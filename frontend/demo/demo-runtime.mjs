@@ -42,10 +42,25 @@ export function upgradeDemoState(state) {
     }
     state.eventSignupVersion = 1;
   }
-  const floors = new Map();
+  const byTopic = new Map();
   for (const reply of state.replies || []) {
-    const floor = (floors.get(reply.topicId) || 0) + 1;floors.set(reply.topicId, floor);
-    if (reply.floor == null) reply.floor = floor;
+    if (!byTopic.has(reply.topicId)) byTopic.set(reply.topicId, []);
+    byTopic.get(reply.topicId).push(reply);
+  }
+  for (const replies of byTopic.values()) {
+    replies.sort((a,b) => (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0) || a.id.localeCompare(b.id));
+    const reserved = new Set(), unnumbered = new Set();
+    for (const reply of replies) {
+      if (!Number.isSafeInteger(reply.floor) || reply.floor < 1 || reserved.has(reply.floor)) unnumbered.add(reply);
+      else reserved.add(reply.floor);
+    }
+    let last = 0;
+    for (const reply of replies) {
+      if (unnumbered.has(reply)) {
+        do { last++; } while (reserved.has(last));
+        reply.floor = last;
+      } else last = Math.max(last, reply.floor);
+    }
   }
   if (state.railwayForumVersion === 1) return state;
   const common = { category:'淮新高铁', authorId:'demo-admin', authorName:'演示管理员', status:'approved', photos:[], audio:null, pinned:false, hot:false, promotionRevision:0, replyCount:0, locked:false, createdAt:now() };
@@ -100,8 +115,14 @@ export async function demoRequest(state, request) {
   const hiddenAuthor = authorId => blocks().some(r => r.active && r.ownerId === actor?.id && r.targetId === authorId);
   const blocked = authorId => blocks().some(r => r.active && (r.ownerId === actor?.id && r.targetId === authorId || r.targetId === actor?.id && r.ownerId === authorId));
   const forumVisible = (row, board = row.category) => row.status === 'approved' || row.authorId === actor?.id || moderates(board);
-  const topicView = row => {
-    const result = { ...row, canModerate:moderates(row.category), replyCount:state.replies.filter(r => r.topicId === row.id && r.status === 'approved').length, pinned:row.status === 'approved' && !!row.pinned, hot:row.status === 'approved' && !!row.hot };
+  const publicForumRow = (row, management) => {
+    const view = { ...row };
+    const staff = actor?.enabled && actor.status === 'approved' && ['superadmin','admin','organizer'].includes(actor.role);
+    if (!management && !staff && actor?.id !== row.authorId) { delete view.reviewNote; delete view.reviewedBy; }
+    return view;
+  };
+  const topicView = (row, management = false) => {
+    const result = { ...publicForumRow(row, management), canModerate:moderates(row.category), replyCount:state.replies.filter(r => r.topicId === row.id && r.status === 'approved' && !hiddenAuthor(r.authorId)).length, pinned:row.status === 'approved' && !!row.pinned, hot:row.status === 'approved' && !!row.hot };
     if (row.status === 'deleted') { for (const key of ['discussionType','sourceName','sourceUrl','forwardedTopicId','audio','photos']) delete result[key];return result; }
     if (row.forwardedTopicId) {
       const source = state.topics.find(r => r.id === row.forwardedTopicId && r.status === 'approved' && canRead(r.category) && !hiddenAuthor(r.authorId));
@@ -109,16 +130,32 @@ export async function demoRequest(state, request) {
     }
     return result;
   };
-  const replyView = (row, topic) => {
-    const result = { ...row, category:topic.category, canModerate:moderates(topic.category) };
+  const replyView = (row, topic, management = false) => {
+    const result = { ...publicForumRow(row, management), category:topic.category, canModerate:moderates(topic.category) };
     if (row.parentId) { const parent = state.replies.find(r => r.id === row.parentId && r.topicId === topic.id && r.status === 'approved' && !hiddenAuthor(r.authorId));result.quoted = parent ? Object.fromEntries(['floor','content','authorName','audio','photos'].filter(key => key in parent).map(key => [key,parent[key]])) : { unavailable:true }; }
     return result;
   };
   const workItems = manage => {
     const rows = [], add = (row, kind, kindLabel, title, stateLabel, section) => rows.push({ id: row.id, kind, kindLabel, title, state: stateLabel, section, createdAt: row.createdAt, updatedAt: row.createdAt, waitingSince: row.createdAt });
-    if (manage) { admin();state.users.filter(u => u.status === 'pending').forEach(u => add(u, 'user', '入会申请', u.name + '的入会申请', '待审核', 'action')); }
-    (manage ? state.topics : mine(state.topics)).filter(t => !manage || t.status === 'pending').forEach(t => add(t, 'forum_topic', '论坛主题', t.title, t.status === 'pending' ? '待审核' : '已处理', t.status === 'pending' ? (manage ? 'action' : 'waiting') : 'done'));
-    for (const row of manage ? state.orders : mine(state.orders)) {
+    if (manage && !demoForumBoards.some(moderates)) fail('你没有管理待办权限');
+    if (manage && actor.role === 'superadmin') {
+      state.users.filter(u => u.status === 'pending').forEach(u => add(u, 'user', '入会申请', u.name + '的入会申请', '待审核', 'action'));
+    }
+    const forumStates = {pending:'待审核', approved:'已通过', rejected:'已退回', hidden:'已下架', deleted:'已删除'};
+    function addForumItem(row, topic, kind) {
+      if (!topic) return;
+      if (manage) {
+        if (row.status !== 'pending' || !moderates(topic.category)) return;
+      } else if (row.authorId !== actor?.id || !canRead(topic.category)) return;
+      const isReply = kind === 'forum_reply';
+      const section = manage ? 'action' : row.status === 'pending' ? 'waiting' : 'done';
+      add(row, kind, isReply ? '论坛回帖' : '论坛主题', isReply ? '回帖：' + topic.title : topic.title, forumStates[row.status], section);
+    }
+    const topics = new Map(state.topics.map(t => [t.id, t]));
+    for (const topic of state.topics) addForumItem(topic, topic, 'forum_topic');
+    for (const reply of state.replies) addForumItem(reply, topics.get(reply.topicId), 'forum_reply');
+    const orders = manage ? (['admin', 'superadmin'].includes(actor.role) ? state.orders : []) : mine(state.orders);
+    for (const row of orders) {
       const work = orderWork(row, manage);
       if (work) add(row, 'order', '特产订单', row.title || row.productTitle, work.state, work.section);
     }
@@ -239,9 +276,9 @@ export async function demoRequest(state, request) {
   if ((match = path.match(/^\/posts\/([^/]+)\/(review|close)$/)) && !read) { const row = pick(state.posts, match[1]);if (match[2] === 'review') admin();else if (row.authorId !== member().id) admin();row.status = match[2] === 'close' ? 'closed' : body.status;return row; }
   if (path === '/notices' && read) return state.notices;
   if ((path === '/notices' || /^\/notices\/[^/]+$/.test(path)) && !read) { admin();const row = { ...body, id: path.split('/')[2] || id('notice'), createdAt: now() };state.notices = [row, ...state.notices.filter(n => n.id !== row.id)];return row; }
-  if (path === '/forum/topics' && read) return state.topics.filter(t => t.status === 'approved' && canRead(t.category) && !hiddenAuthor(t.authorId)).map(topicView);
-  if (path === '/my/forum' && read) { member();return mine(state.topics).map(topicView); }
-  if (path === '/admin/forum' && read) { if (!demoForumBoards.some(moderates)) fail('仅版主可以查看管理队列');return { topics:state.topics.filter(t => moderates(t.category)).map(topicView), replies:state.replies.filter(r => moderates(pick(state.topics,r.topicId).category)).map(r => replyView(r,pick(state.topics,r.topicId))) }; }
+  if (path === '/forum/topics' && read) return state.topics.filter(t => t.status === 'approved' && canRead(t.category) && !hiddenAuthor(t.authorId)).map(t => topicView(t));
+  if (path === '/my/forum' && read) { member();return mine(state.topics).map(t => topicView(t)); }
+  if (path === '/admin/forum' && read) { if (!demoForumBoards.some(moderates)) fail('仅版主可以查看管理队列');return { topics:state.topics.filter(t => moderates(t.category)).map(t => topicView(t,true)), replies:state.replies.filter(r => moderates(pick(state.topics,r.topicId).category)).map(r => replyView(r,pick(state.topics,r.topicId),true)) }; }
   if (path === '/forum/topics' && method === 'POST') {
     const by = author(), category = forumText(body,'category',1,40);if (!demoForumBoards.includes(category)) fail('选项无效：category');participate(category,true);
     const photos = photoRefs(body.photoIds), audio = mediaView(state.media[body.audioId]);
@@ -251,7 +288,7 @@ export async function demoRequest(state, request) {
   }
   if ((match = path.match(/^\/forum\/topics\/([^/]+)$/)) && read) {
     const topic=pick(state.topics,match[1]);participate(topic.category,false);if (topic.status === 'deleted' || !forumVisible(topic) || hiddenAuthor(topic.authorId)) fail('话题不存在或尚未公开');
-    return { topic:topicView(topic), replies:state.replies.filter(r => r.topicId === topic.id && forumVisible(r,topic.category) && !hiddenAuthor(r.authorId)).map(r => replyView(r,topic)) };
+    return { topic:topicView(topic), replies:state.replies.filter(r => r.topicId === topic.id && forumVisible(r,topic.category) && !hiddenAuthor(r.authorId)).sort((a,b) => a.floor-b.floor).map(r => replyView(r,topic)) };
   }
   if ((match = path.match(/^\/forum\/topics\/([^/]+)\/replies$/)) && method === 'POST') {
     const by=author(),topic=pick(state.topics,match[1]);if (topic.status !== 'approved' || topic.locked) fail('话题尚未公开或已关闭回复');participate(topic.category,true);if (blocked(topic.authorId)) fail('拉黑后不能向对方的话题回复');
@@ -261,11 +298,16 @@ export async function demoRequest(state, request) {
       if (parent.topicId !== topic.id || parent.status !== 'approved' || hiddenAuthor(parent.authorId)) fail('引用的楼层已不可用');
       if (blocked(parent.authorId)) fail('拉黑后不能引用对方的回复');
     }
-    const row={...by,id:id('reply'),topicId:topic.id,content:forumText(body,'content',photos.length || audio ? 0 : 2,2000),parentId,status:'pending',photos,audio,floor:state.replies.filter(r => r.topicId === topic.id).length+1};state.replies.push(row);return replyView(row,topic);
+    const lastFloor=state.replies.reduce((highest,r) => r.topicId === topic.id ? Math.max(highest,r.floor) : highest,0);
+    const row={...by,id:id('reply'),topicId:topic.id,content:forumText(body,'content',photos.length || audio ? 0 : 2,2000),parentId,status:'pending',photos,audio,floor:lastFloor+1};state.replies.push(row);return replyView(row,topic);
   }
   if ((match = path.match(/^\/forum\/(topics|replies)\/([^/]+)\/(review|delete|lock|promotion)$/)) && !read) {
     member();const row=pick(match[1] === 'topics' ? state.topics : state.replies,match[2]),topic=match[1] === 'topics' ? row : pick(state.topics,row.topicId),action=match[3];
     if (!['delete','lock'].includes(action) || row.authorId !== actor.id) requireModerator(topic.category);
+    const result = () => match[1] === 'topics' ? topicView(row) : replyView(row,topic);
+    const clearTopicPromotion = () => {
+      row.pinned=false;row.hot=false;row.pinnedAt='';row.promotionRevision=(row.promotionRevision || 0)+1;
+    };
     if (action === 'promotion') {
       if (match[1] !== 'topics' || row.status !== 'approved') fail('仅已公开的话题可以置顶或设为热帖');
       if (typeof body.revision !== 'number' || body.revision !== (row.promotionRevision || 0)) fail('话题推荐状态已更新，请刷新后重试');
@@ -275,14 +317,24 @@ export async function demoRequest(state, request) {
       if (pinned !== !!row.pinned || hot !== !!row.hot) { row.pinnedAt=pinned ? row.pinnedAt || now() : '';row.pinned=pinned;row.hot=hot;row.promotionRevision=(row.promotionRevision || 0)+1; }
     } else if (action === 'lock') { if (match[1] !== 'topics') fail('只能关闭话题回复');row.locked=true; }
     else if (action === 'delete') {
-      forumText(body,'note',2,300);row.status='deleted';row.content='';for (const key of ['sourceName','sourceUrl','discussionType','forwardedTopicId','audio','photos']) delete row[key];
-      if (match[1] === 'topics') { row.title='已删除的话题';row.locked=true; }
+      const note=forumText(body,'note',2,300);
+      if(row.status === 'deleted') {
+        if(row.reviewedBy === actor.id && row.reviewNote === note) return result();
+        fail('内容已被删除，请刷新列表');
+      }
+      row.status='deleted';row.content='';row.reviewedBy=actor.id;row.reviewNote=note;
+      for (const key of ['sourceName','sourceUrl','discussionType','forwardedTopicId','audio','photos']) delete row[key];
+      if (match[1] === 'topics') { row.title='已删除的话题';row.locked=true;clearTopicPromotion(); }
     } else {
+      if (!['approved','rejected','hidden'].includes(body.status)) fail('请选择有效的审核状态');
+      const note=forumText(body,'note',body.status === 'approved' ? 0 : 2,300);
+      if (row.status === body.status && row.reviewedBy === actor.id && row.reviewNote === note) return result();
+      if ('expectedStatus' in body && row.status !== body.expectedStatus) fail('内容状态已变化，请刷新后重新审核');
       if (!(row.status === 'pending' && ['approved','rejected'].includes(body.status) || row.status === 'approved' && body.status === 'hidden' || row.status === 'hidden' && body.status === 'approved')) fail('内容已被处理，请刷新列表');
-      row.reviewNote=forumText(body,'note',body.status === 'approved' ? 0 : 2,300);row.status=body.status;
+      row.reviewNote=note;row.status=body.status;row.reviewedBy=actor.id;
+      if(match[1] === 'topics' && body.status === 'hidden') clearTopicPromotion();
     }
-    if (row.status !== 'approved') { if (match[1] === 'topics' && (row.pinned || row.hot)) row.promotionRevision=(row.promotionRevision || 0)+1;row.pinned=false;row.hot=false;row.pinnedAt=''; }
-    return match[1] === 'topics' ? topicView(row) : replyView(row,topic);
+    return result();
   }
   if (path === '/forum/restrictions') {
     member();if (read) { if (!demoForumBoards.some(moderates)) fail('仅版主可查看');return restrictions().filter(r => r.active && moderates(r.board)); }
@@ -331,20 +383,26 @@ export async function demoRequest(state, request) {
   if (path === '/admin/broadcasts' && read) { admin();return state.broadcasts.map(broadcastView); }
   if ((path === '/admin/broadcasts' || /^\/admin\/broadcasts\/[^/]+$/.test(path)) && !read) { admin();const row = { ...body, id: path.split('/')[3] || id('broadcast'), revision: (body.revision || 0) + 1, startsAt: body.startsAt || now(), createdAt: now(), audio: mediaView(state.media[body.audioId]) };state.broadcasts = [row, ...state.broadcasts.filter(b => b.id !== row.id)];return broadcastView(row); }
   if ((match = path.match(/^\/admin\/broadcasts\/([^/]+)\/withdraw$/)) && !read) { admin();const row = pick(state.broadcasts, match[1]);row.status = 'withdrawn';return row; }
-  if (path === '/work/summary') { const own = workItems(false);return { action: own.filter(i => i.section === 'action').length, waiting: own.filter(i => i.section === 'waiting').length, upcoming: own.filter(i => i.section === 'upcoming').length, done: own.filter(i => i.section === 'done').length, unread: 0, pending: actor?.role === 'superadmin' ? workItems(true).length : 0 }; }
+  if (path === '/work/summary') { const own = workItems(false);return { action: own.filter(i => i.section === 'action').length, waiting: own.filter(i => i.section === 'waiting').length, upcoming: own.filter(i => i.section === 'upcoming').length, done: own.filter(i => i.section === 'done').length, unread: 0, pending: demoForumBoards.some(moderates) ? workItems(true).length : 0 }; }
   if (path === '/work/items') { member();const rows = workItems(url.searchParams.get('manage') === 'true'), kind = url.searchParams.get('kind'), filter = url.searchParams.get('filter');const items = rows.filter(r => (!kind || kind === 'all' || r.kind === kind) && (!filter || filter === 'all' || r.section === filter));return { items, total: items.length, page: 1, pages: 1, counts: {}, through: 0 }; }
   if (path === '/work/target') {
     member();const manage = url.searchParams.get('manage') === 'true', kind = url.searchParams.get('kind'), key = url.searchParams.get('id'), item = workItems(manage).find(r => r.id === key && r.kind === kind);
     if (!item) fail('该演示事项已处理，请刷新列表');
     const actions = [];
     if (manage && kind === 'user') actions.push({ label: '通过入会申请', url: '/admin/members/' + key + '/review', body: { status: 'approved' } });
-    if (manage && kind === 'forum_topic') actions.push({ label: '审核通过', url: '/forum/topics/' + key + '/review', body: { status: 'approved' } });
+    if (kind === 'forum_reply' || kind === 'forum_topic') {
+      const isReply = kind === 'forum_reply', row = pick(isReply ? state.replies : state.topics, key);
+      const fields = [{label:'当前状态', value:item.state}];
+      if (row.content && row.status !== 'deleted') fields.push({label:'内容', value:row.content});
+      if (row.reviewNote) fields.push({label:'审核说明', value:row.reviewNote});
+      return {...item, fields, actions, navigate:'forum', ...(isReply ? {topicId:row.topicId} : {})};
+    }
     if (kind === 'order') actions.push(...orderWorkActions(pick(state.orders, key), manage));
     if (!manage && kind === 'signup' && item.section === 'upcoming') {
       const event = pick(state.events, pick(state.signups, key).eventId);
       if (event.status === 'published' && Date.parse(event.startsAt) > Date.now()) actions.push({ label: '取消报名', url: '/events/' + event.id + '/cancel-signup', body: {} });
     }
-    return { ...item, fields: [{ label: '当前状态', value: item.state }, { label: '演示说明', value: '此记录仅保存在当前浏览器。' }], actions, ...(kind === 'forum_topic' ? { navigate: 'forum' } : {}) };
+    return { ...item, fields: [{ label: '当前状态', value: item.state }, { label: '演示说明', value: '此记录仅保存在当前浏览器。' }], actions };
   }
   if (path === '/work/notices') return { items: [], total: 0, page: 1, pages: 1, counts: {}, through: 0 };
   if (path === '/admin/resources') return { resources: [], exchanges: [] };

@@ -86,4 +86,95 @@ class RailwayForumTests {
         call("POST","/forum/replies/"+s(reply,"id")+"/review",moderator,map("status","hidden","note","测试隐藏回复"),200);
         assertEquals(Collections.emptyList(),data(call("GET","/forum/topics/"+s(rail,"id"),null,null,200)).get("replies"));
     }
+
+    @Test void retryingReviewKeepsTheFirstDecisionForBothTopicsAndReplies() throws Exception {
+        String writer=s(member(null),"token"), moderator=s(member("淮新高铁"),"token");
+        String topicId=s(post(writer,input()),"id"), topic="/forum/topics/"+topicId;
+        String target=topic+"/review";
+        Map<String,Object> decision=map("status","approved","expectedStatus","pending","note","资料核对完毕");
+        call("POST",target,moderator,decision,200);
+        Map<String,Object> first=store.get("forum_topic",topicId);
+        int audits=store.all("audit").size();
+        call("POST",target,moderator,decision,200);
+        call("POST",target,admin,decision,409);
+        call("POST",target,moderator,map("status","approved","note","另一条说明"),409);
+        assertEquals(first,store.get("forum_topic",topicId));
+        assertEquals(audits,store.all("audit").size());
+        String replyId=s(data(call("POST",topic+"/replies",writer,map("content","请核对换乘资料"),200)),"id");
+        Map<String,Object> reject=map("status","rejected","note","请补充资料出处");
+        String reviewReply="/forum/replies/"+replyId+"/review";
+        call("POST",reviewReply,moderator,reject,200);
+        Map<String,Object> originalReply=store.get("forum_reply",replyId);
+        call("POST",reviewReply,moderator,reject,200);
+        assertEquals(originalReply,store.get("forum_reply",replyId));
+    }
+
+    @Test void staleApprovalFromBeforeAHideDoesNotReopenTheTopic() throws Exception {
+        String writer=s(member(null),"token"), topicId=s(post(writer,input()),"id");
+        String route="/forum/topics/"+topicId+"/review";
+        Map<String,Object> approve=map("status","approved","expectedStatus","pending","note","");
+        call("POST",route,admin,approve,200);
+        call("POST",route,admin,map("status","hidden","expectedStatus","approved","note","资料需要复核"),200);
+        Map<String,Object> hidden=store.get("forum_topic",topicId);
+        call("POST",route,admin,approve,409);
+        assertEquals(hidden,store.get("forum_topic",topicId));
+        call("POST",route,admin,map("status","approved","expectedStatus","hidden","note","复核完毕"),200);
+    }
+
+    @Test void repeatedLockAndDeletePreserveAuditAndTheFirstDeletionRecord() throws Exception {
+        String writer=s(member(null),"token"), topicId=s(post(writer,input()),"id");
+        String route="/forum/topics/"+topicId;
+        review(topicId,admin,"approved");
+        call("POST",route+"/lock",writer,null,200);
+        Map<String,Object> locked=store.get("forum_topic",topicId);
+        int audits=store.all("audit").size();
+        call("POST",route+"/lock",writer,null,200);
+        assertEquals(locked,store.get("forum_topic",topicId));
+        assertEquals(audits,store.all("audit").size());
+        Map<String,Object> deletion=map("note","作者撤回旧资料");
+        call("POST",route+"/delete",writer,deletion,200);
+        Map<String,Object> deleted=store.get("forum_topic",topicId);
+        call("POST",route+"/delete",writer,deletion,200);
+        call("POST",route+"/delete",admin,deletion,409);
+        call("POST",route+"/delete",writer,map("note","不同的删除说明"),409);
+        assertEquals(deleted,store.get("forum_topic",topicId));
+        assertEquals(audits+1,store.all("audit").size());
+    }
+
+    @Test void countOfPublicRepliesReflectsTheMembersCurrentBlockList() throws Exception {
+        String writer=s(member(null),"token"), viewer=s(member(null),"token");
+        Map<String,Object> contributor=member(null);
+        String topicId=s(post(writer,input()),"id"), route="/forum/topics/"+topicId;
+        review(topicId,admin,"approved");
+        String replyId=s(data(call("POST",route+"/replies",s(contributor,"token"),map("content","资料补充说明"),200)),"id");
+        call("POST","/forum/replies/"+replyId+"/review",admin,map("status","approved"),200);
+        String block="/members/"+s(contributor,"id")+"/block";
+        call("POST",block,viewer,map("active",true),200);
+        Map<String,Object> detail=data(call("GET",route,viewer,null,200));
+        assertEquals(List.of(),detail.get("replies"));
+        assertEquals(0,data(map("data",detail.get("topic"))).get("replyCount"));
+        assertEquals(0,list(call("GET","/forum/topics",viewer,null,200)).get(0).get("replyCount"));
+        assertEquals(1,list(call("GET","/forum/topics",null,null,200)).get(0).get("replyCount"));
+        call("POST",block,viewer,map("active",false),200);
+        assertEquals(1,list(call("GET","/forum/topics",viewer,null,200)).get(0).get("replyCount"));
+    }
+
+    @Test @SuppressWarnings("unchecked") void oldAndCurrentFloorsKeepStableNumbersAcrossReadingQuotingAndAppending() throws Exception {
+        String token=s(member(null),"token"), topicId=s(post(token,input()),"id"), route="/forum/topics/"+topicId;
+        review(topicId,admin,"approved");
+        Map<String,Object> legacy=map("id","old-a","topicId",topicId,"authorId",store.get("forum_topic",topicId).get("authorId"),"authorName","旧会员","content","旧版第一条回复","status","approved","createdAt","2025-01-01T00:00:00Z");
+        Map<String,Object> kept=new LinkedHashMap<>(legacy), duplicate=new LinkedHashMap<>(legacy);
+        kept.putAll(map("id","old-b","floor",8,"parentId","old-a","createdAt","2025-01-02T00:00:00Z"));
+        duplicate.putAll(map("id","old-c","floor",8,"createdAt","2025-01-03T00:00:00Z"));
+        for(Map<String,Object> r:List.of(legacy,kept,duplicate))store.save("forum_reply",r);
+        List<Map<String,Object>> floors=(List<Map<String,Object>>)data(call("GET",route,null,null,200)).get("replies");
+        assertEquals(List.of(1,8,9),floors.stream().map(r->r.get("floor")).toList());
+        assertEquals(1,((Map<?,?>)floors.get(1).get("quoted")).get("floor"));
+        assertFalse(store.get("forum_reply","old-a").containsKey("floor"),"Opening a topic must leave storage untouched");
+        Map<String,Object> added=data(call("POST",route+"/replies",token,map("parentId","old-a","content","引用旧版楼层"),200));
+        assertEquals(10,added.get("floor"));
+        assertEquals(1,store.get("forum_reply","old-a").get("floor"));
+        assertEquals(8,store.get("forum_reply","old-b").get("floor"));
+        assertEquals(9,store.get("forum_reply","old-c").get("floor"));
+    }
 }

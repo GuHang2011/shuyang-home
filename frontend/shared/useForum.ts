@@ -9,6 +9,11 @@ export function useForum(getUser: () => Row | null, api: (path: string, method?:
   const error = ref(''), message = ref(''), busy = ref(false), creating = ref(false), form = ref<Row>({}), reply = ref(''), replyAudio = ref<Row | null>(null), replyPhotos = ref<Row[]>([]), quoted = ref<Row | null>(null), operation = ref<Row | null>(null), note = ref('');
   let generation = 0, detailGeneration = 0;
   const scope = useRequestScope();
+  // The list remains interactive while a topic is loading.
+  watch([tab, category, discussionType, sort, query], () => {
+    ++detailGeneration;
+    error.value = '';message.value = '';
+  }, { flush: 'sync' });
   const lockedBoard = computed(() => getBoard().trim());
   const railwayMode = computed(() => (lockedBoard.value || category.value) === RAILWAY_BOARD);
   const moderator = computed(() => {
@@ -57,9 +62,21 @@ export function useForum(getUser: () => Row | null, api: (path: string, method?:
       }
     } catch (e) { if (current()) error.value = (e as Error).message; }
   }
-  async function detail(row: Row) {
+  function clearReplyDraft() {
+    reply.value = '';quoted.value = null;replyAudio.value = null;replyPhotos.value = [];
+  }
+  function closeDetail() {
+    ++detailGeneration;
+    selected.value = null;replies.value = [];
+    clearReplyDraft();
+    error.value = '';message.value = '';
+  }
+  function detail(row: Row) {
+    closeDetail();
+    return loadTopic(row, false);
+  }
+  async function loadTopic(row: Row, refresh: boolean) {
     const valid = scope.capture(), version = ++detailGeneration;
-    selected.value = null;replies.value = [];reply.value = '';quoted.value = null;replyAudio.value = null;replyPhotos.value = [];
     error.value = '';
     if (lockedBoard.value && row.category && !inBoard(row)) { error.value = '该话题不属于当前板块';return; }
     const current = () => valid() && version === detailGeneration;
@@ -71,6 +88,7 @@ export function useForum(getUser: () => Row | null, api: (path: string, method?:
       if (lockedBoard.value && topic.forwarded && !topic.forwarded.unavailable && !inBoard(topic.forwarded)) topic.forwarded = { unavailable: true };
       selected.value = topic;
       replies.value = (data.replies || []).filter((r: Row) => r.topicId === topic.id).map((r: Row) => ({ ...r, category: topic.category }));
+      if (refresh && quoted.value) quoted.value = replies.value.find(r => r.id === quoted.value?.id && r.status === 'approved') || null;
       creating.value = false;
     } catch (e) { if (current()) { selected.value = null;replies.value = [];error.value = (e as Error).message; } }
   }
@@ -106,38 +124,51 @@ export function useForum(getUser: () => Row | null, api: (path: string, method?:
     const target = selected.value;
     if (!inBoard(target)) { error.value = '该话题不属于当前板块';return; }
     if (quoted.value && !replies.value.some(r => r.id === quoted.value?.id)) { error.value = '引用的回复已不可见，请重新选择';return; }
-    const current = scope.capture();busy.value = true;error.value = '';
+    const current = scope.capture(), version = detailGeneration;
+    const here = () => current() && version === detailGeneration && selected.value?.id === target.id;
+    const text = reply.value, audioId = replyAudio.value?.id || '', photoIds = replyPhotos.value.map(p => p.id), parentId = quoted.value?.id || '';
+    busy.value = true;error.value = '';message.value = '';
     try {
-      await api('/forum/topics/' + encodeURIComponent(target.id) + '/replies', 'POST', { content: reply.value, audioId: replyAudio.value?.id || '', photoIds: replyPhotos.value.map(p => p.id), parentId: quoted.value?.id || '' });
-      if (!current()) return;
-      if (selected.value?.id === target.id) await detail(target);
-      if (!current()) return;
-      message.value = '回复已提交审核';await load();
-    } catch (e) { if (current()) error.value = (e as Error).message; }
+      await api('/forum/topics/' + encodeURIComponent(target.id) + '/replies', 'POST', { content: text, audioId, photoIds, parentId });
+      if (!here()) return;
+      if (reply.value === text && (replyAudio.value?.id || '') === audioId && (quoted.value?.id || '') === parentId &&
+          replyPhotos.value.length === photoIds.length && replyPhotos.value.every((photo, index) => photo.id === photoIds[index])) clearReplyDraft();
+      message.value = '回复已提交审核';
+      await load();
+      if (here()) await loadTopic(target, true);
+    } catch (e) { if (here()) error.value = (e as Error).message; }
     finally { if (current()) busy.value = false; }
   }
   const labels: Record<string, string> = { approved: '审核通过／恢复', rejected: '退回内容', hidden: '隐藏内容', delete: '删除内容', mute: '板块禁言', kick: '移出版块', restore: '恢复板块参与', block: '拉黑会员', unblock: '取消拉黑', lock: '关闭话题回复', pin: '置顶话题', unpin: '取消置顶', hot: '设为热帖', unhot: '取消热帖' };
   function ask(row: Row, action: string, kind = 'topics') {
     if (action !== 'unblock' && !inBoard(row)) { error.value = '该内容不属于当前板块';return; }
+    ++detailGeneration;
     operation.value = { row, action, kind, title: labels[action] };note.value = '';error.value = '';
   }
   async function perform() {
     if (busy.value || !operation.value) return;
-    const { row, action, kind } = operation.value;
+    const confirmation = operation.value;
+    const { row, action, kind } = confirmation;
     if (action !== 'unblock' && !inBoard(row)) { operation.value = null;error.value = '该内容不属于当前板块';return; }
-    const current = scope.capture();busy.value = true;error.value = '';
+    const current = scope.capture(), version = detailGeneration, target = selected.value;
+    const sameView = () => current() && version === detailGeneration;
+    busy.value = true;error.value = '';
     try {
       if (['pin', 'unpin', 'hot', 'unhot'].includes(action)) await api('/forum/topics/' + row.id + '/promotion', 'PUT', { revision: row.promotionRevision || 0, ...(['pin', 'unpin'].includes(action) ? { pinned: action === 'pin' } : { hot: action === 'hot' }) });
-      else if (['approved', 'rejected', 'hidden'].includes(action)) await api('/forum/' + kind + '/' + row.id + '/review', 'POST', { status: action, note: note.value });
+      else if (['approved', 'rejected', 'hidden'].includes(action)) await api('/forum/' + kind + '/' + row.id + '/review', 'POST', { status: action, expectedStatus: row.status, note: note.value });
       else if (action === 'delete') await api('/forum/' + kind + '/' + row.id + '/delete', 'POST', { note: note.value });
       else if (action === 'lock') await api('/forum/topics/' + row.id + '/lock', 'POST');
       else if (action === 'block' || action === 'unblock') await api('/members/' + (row.authorId || row.id) + '/block', 'POST', { active: action === 'block' });
       else await api('/forum/restrictions', 'POST', { userId: row.authorId || row.userId, board: lockedBoard.value || row.category || row.board, action, reason: note.value });
-      if (!current()) return;
-      operation.value = null;message.value = '操作已完成';
-      if (action === 'delete' || action === 'block') selected.value = null;
-      await load();if (current() && selected.value) await detail(selected.value);
-    } catch (e) { if (current()) error.value = (e as Error).message; }
+      if (!sameView() || operation.value !== confirmation) return;
+      operation.value = null;
+      const close = target && (action === 'delete' && kind === 'topics' && target.id === row.id ||
+        action === 'block' && target.authorId === row.authorId);
+      if (close) closeDetail();
+      message.value = '操作已完成';
+      await load();
+      if (!close && target && sameView() && selected.value?.id === target.id) await loadTopic(target, true);
+    } catch (e) { if (sameView() && operation.value === confirmation) error.value = (e as Error).message; }
     finally { if (current()) busy.value = false; }
   }
   watch([() => getUser()?.id, () => getUser()?.role, () => getUser()?.status, () => getUser()?.enabled, () => JSON.stringify(getUser()?.forumBoards || []), lockedBoard], () => {
@@ -148,5 +179,5 @@ export function useForum(getUser: () => Row | null, api: (path: string, method?:
     void load();
   }, { flush: 'sync' });
   onMounted(load);
-  return { topics, mine, managed, managedReplies, restrictions, blocks, selected, replies, tab, category, query, discussionType, sort, lockedBoard, railwayMode, error, message, busy, creating, form, reply, replyAudio, replyPhotos, quoted, operation, note, moderator, visible, load, detail, create, post, respond, ask, perform };
+  return { topics, mine, managed, managedReplies, restrictions, blocks, selected, replies, tab, category, query, discussionType, sort, lockedBoard, railwayMode, error, message, busy, creating, form, reply, replyAudio, replyPhotos, quoted, operation, note, moderator, visible, load, detail, closeDetail, create, post, respond, ask, perform };
 }

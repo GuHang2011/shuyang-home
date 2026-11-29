@@ -16,6 +16,98 @@ test('demo upgrade restores missing reply floors per topic and preserves existin
   upgradeDemoState(state);assert.deepEqual(state.replies.map(r=>r.floor),[1,1,2,3,8]);
   upgradeDemoState(state);assert.deepEqual(state.replies.map(r=>r.floor),[1,1,2,3,8]);
 });
+test('mixed legacy floors are unique and stable through quotes and new replies', async () => {
+  const state=createDemoState(), topicId='demo-rail-rules', path='/forum/topics/'+topicId;
+  const seed={topicId, authorId:'demo-member', authorName:'演示会员', content:'旧版回复内容',status:'approved'};
+  state.replies=[
+    {...seed,id:'third',floor:8,createdAt:'2025-01-03T00:00:00Z'},
+    {...seed,id:'second',floor:8,parentId:'first',createdAt:'2025-01-02T00:00:00Z'},
+    {...seed,id:'first',createdAt:'2025-01-01T00:00:00Z'}
+  ];
+  upgradeDemoState(state);
+  const detail=await call(state,path);
+  assert.deepEqual(detail.replies.map(r=>r.floor),[1,8,9]);
+  assert.equal(detail.replies[1].quoted.floor,1);
+  const row=await call(state,path+'/replies','POST',{content:'补充旧楼资料',parentId:'first'});
+  assert.equal(row.floor,10);
+  const before=structuredClone(state);
+  upgradeDemoState(state);
+  assert.deepEqual(state,before);
+});
+test('forum member block filters public reply counts on list and detail', async () => {
+  const state=createDemoState(), key='demo-rail-rules', route='/forum/topics/'+key;
+  state.users.push({...state.users[0],id:'reply-member'});
+  const reply=await call(state,route+'/replies','POST',{content:'回复演示资料'},'reply-member');
+  await call(state,'/forum/replies/'+reply.id+'/review','POST',{status:'approved'},'demo-admin');
+  await call(state,'/members/reply-member/block','POST',{active:true});
+  const detail=await call(state,route);
+  assert.equal(detail.replies.length,0);assert.equal(detail.topic.replyCount,0);
+  assert.equal((await call(state,'/forum/topics')).find(r=>r.id===key).replyCount,0);
+  assert.equal((await call(state,route,'GET',undefined,'guest')).topic.replyCount,1);
+  await call(state,'/members/reply-member/block','POST',{active:false});
+  assert.equal((await call(state,route)).topic.replyCount,1);
+});
+test('same reviewer can replay a topic or reply decision with original note while others must refresh', async () => {
+  const state=createDemoState();state.users.push({...state.users[0],id:'other-mod',role:'moderator',forumBoards:['淮新高铁']});
+  const row=await call(state,'/forum/topics','POST',railDraft()), route='/forum/topics/'+row.id;
+  const decision={status:'approved',expectedStatus:'pending',note:'资料核对完毕'};
+  await call(state,route+'/review','POST',decision,'demo-admin');
+  const reply=await call(state,route+'/replies','POST',{content:'请核对换乘资料'});
+  const replies='/forum/replies/'+reply.id, before=structuredClone(state);
+  await call(state,route+'/review','POST',decision,'demo-admin');
+  await assert.rejects(call(state,route+'/review','POST',{...decision,note:'另一条说明'},'demo-admin'));
+  await assert.rejects(call(state,route+'/review','POST',decision,'other-mod'));
+  assert.deepEqual(state,before);
+  const reject={status:'rejected',note:'请补充资料出处'};
+  await call(state,replies+'/review','POST',reject,'other-mod');
+  const after=structuredClone(state);
+  await call(state,replies+'/review','POST',reject,'other-mod');
+  assert.deepEqual(state,after);
+});
+test('old approval cannot reopen a subsequently hidden topic and a current review can restore it', async () => {
+  const state=createDemoState(), row=await call(state,'/forum/topics','POST',railDraft()), path='/forum/topics/'+row.id+'/review';
+  const approve={status:'approved',expectedStatus:'pending',note:''};
+  await call(state,path,'POST',approve,'demo-admin');
+  await call(state,path,'POST',{status:'hidden',expectedStatus:'approved',note:'复核资料'},'demo-admin');
+  const before=structuredClone(state);
+  await assert.rejects(call(state,path,'POST',approve,'demo-admin'),/状态已变化/);
+  assert.deepEqual(state,before);
+  await call(state,path,'POST',{status:'approved',expectedStatus:'hidden',note:'核对完毕'},'demo-admin');
+});
+test('lock and deletion retries preserve original deletion actor, note and promotion revision', async () => {
+  const state=createDemoState(), row=await call(state,'/forum/topics','POST',railDraft()), path='/forum/topics/'+row.id;
+  await call(state,path+'/review','POST',{status:'approved'},'demo-admin');
+  await call(state,path+'/lock','POST');const locked=structuredClone(state);
+  await call(state,path+'/lock','POST');assert.deepEqual(state,locked);
+  const deletion={note:'作者撤回资料'};
+  await call(state,path+'/delete','POST',deletion);
+  const before=structuredClone(state), deleted=state.topics.find(t=>t.id===row.id);
+  assert.equal(deleted.reviewNote,deletion.note);assert.equal(deleted.reviewedBy,'demo-member');
+  await call(state,path+'/delete','POST',deletion);
+  await assert.rejects(call(state,path+'/delete','POST',deletion,'demo-admin'));
+  await assert.rejects(call(state,path+'/delete','POST',{note:'另一个理由'}));
+  assert.deepEqual(state,before);
+});
+test('review notes and reviewer appear in own records and the moderator queue but not public topics or floors', async () => {
+  const state=createDemoState(), other='reader';state.users.push({...state.users[0],id:other,role:'moderator',forumBoards:['淮新高铁']});
+  const row=await call(state,'/forum/topics','POST',railDraft()), route='/forum/topics/'+row.id;
+  const review={status:'approved',note:'阅读资料原件'};
+  await call(state,route+'/review','POST',review,'demo-admin');
+  const reply=await call(state,route+'/replies','POST',{content:'演示回复内容'});
+  await call(state,'/forum/replies/'+reply.id+'/review','POST',review,'demo-admin');
+  for(const actor of ['guest',other]){
+    const detail=await call(state,route,'GET',undefined,actor);
+    const list=(await call(state,'/forum/topics','GET',undefined,actor)).find(t=>t.id===row.id);
+    for(const item of [detail.topic,detail.replies[0],list]){
+      assert.equal(item.reviewNote,undefined);assert.equal(item.reviewedBy,undefined);
+    }
+  }
+  const own=(await call(state,'/my/forum')).find(t=>t.id===row.id);
+  const queue=await call(state,'/admin/forum','GET',undefined,other);
+  for(const item of [own,queue.topics.find(t=>t.id===row.id),queue.replies.find(r=>r.id===reply.id)]){
+    assert.equal(item.reviewNote,review.note);assert.equal(item.reviewedBy,'demo-admin');
+  }
+});
 test('railway topics validate type and paired safe source metadata before saving', async () => {
   const state=createDemoState(),n=state.topics.length;
   for(const change of [{discussionType:'通车确认'},{discussionType:true},{sourceName:''},{sourceUrl:''},{sourceUrl:'javascript:alert(1)'},{sourceUrl:'//example.org'},{sourceUrl:'https://user:secret@example.org'},{sourceUrl:'https://example.org:99999'},{sourceUrl:'https://example.org/\npath'},{sourceUrl:'https://example.org/<script>'},{sourceName:'x'.repeat(101)},{sourceUrl:'x'.repeat(1001)}]) await assert.rejects(call(state,'/forum/topics','POST',{...railDraft(),...change}));
@@ -295,6 +387,26 @@ test('work summary matches the local pending list and allows review', async () =
   const list = await call(state, '/work/items?manage=true', 'GET', undefined, 'demo-admin');assert.equal(list.total, summary.pending);
   const detail = await call(state, '/work/target?manage=true&kind=user&id=demo-pending', 'GET', undefined, 'demo-admin');
   await call(state, detail.actions[0].url, 'POST', detail.actions[0].body, 'demo-admin');assert.equal((await call(state, '/work/summary', 'GET', undefined, 'demo-admin')).pending, 0);
+});
+test('a reply appears in the member and assigned board moderator work lists and opens the right thread', async () => {
+  const state = createDemoState(), topicId = 'demo-rail-rules';
+  const moderator = 'demo-rail-moderator';
+  state.users.push({...state.users[0], id: moderator, role: 'moderator', forumBoards: ['淮新高铁']});
+  const reply = await call(state, '/forum/topics/' + topicId + '/replies', 'POST', {content: '想了解接驳安排'});
+  await call(state, '/forum/topics/demo-topic/replies', 'POST', {content: '另一板块的回帖'});
+  const queue = '/work/items?manage=true&kind=forum_reply';
+  const pending = await call(state, queue, 'GET', undefined, moderator);
+  assert.deepEqual(pending.items.map(item => item.id), [reply.id]);
+  assert.equal((await call(state, '/work/summary', 'GET', undefined, moderator)).pending, 1);
+  const target = '/work/target?kind=forum_reply&id=' + reply.id;
+  for (const item of [await call(state, target), await call(state, target + '&manage=true', 'GET', undefined, moderator)]) {
+    assert.equal(item.topicId, topicId);
+    assert.equal(item.navigate, 'forum');
+    assert.equal(item.state, '待审核');
+  }
+  await call(state, '/forum/replies/' + reply.id + '/review', 'POST', {status: 'approved', expectedStatus: 'pending'}, moderator);
+  assert.equal((await call(state, queue, 'GET', undefined, moderator)).total, 0);
+  assert.equal((await call(state, target)).state, '已通过');
 });
 
 test('address notes remain private and withdrawing visibility hides contact data', async () => {

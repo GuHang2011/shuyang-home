@@ -34,8 +34,13 @@ public class CommunityController {
         store.lockWrites();Map<String,Object> actor=auth.require(req),row=store.get(kind,id);
         if(kind.startsWith("forum_")){Map<String,Object> topic=kind.equals("forum_topic")?row:store.get("forum_topic",s(row,"topicId"));policy.requireModerator(actor,s(topic,"category"));}else if(!auth.isStaff(actor))throw new ApiException(403,"仅组织者可以审核资源");
         String next=choice(input,"status","approved","rejected","hidden");String current=s(row,"status");
+        String note=text(input,"note",next.equals("approved")?0:2,300);
+        if(kind.startsWith("forum_")){
+            if(current.equals(next)&&s(actor,"id").equals(s(row,"reviewedBy"))&&note.equals(s(row,"reviewNote")))return ApiResponse.ok(row);
+            if(input.containsKey("expectedStatus")&&!current.equals(input.get("expectedStatus")))throw new ApiException(409,"内容状态已变化，请刷新后重新审核");
+        }
         if(!((current.equals("pending")&&(next.equals("approved")||next.equals("rejected")))||(current.equals("approved")&&next.equals("hidden"))||(current.equals("hidden")&&next.equals("approved"))))throw new ApiException(409,"内容已被处理，请刷新列表");
-        row.putAll(map("status",next,"reviewNote",text(input,"note",next.equals("approved")?0:2,300),"reviewedBy",s(actor,"id")));
+        row.putAll(map("status",next,"reviewNote",note,"reviewedBy",s(actor,"id")));
         if(kind.equals("forum_topic")&&next.equals("hidden"))ForumPromotion.clear(row);
         store.save(kind,row);auth.audit(actor,kind+"."+next,id);return ApiResponse.ok(row);
     }
@@ -46,27 +51,68 @@ public class CommunityController {
         for(Object item:(List<?>)value){if(!(item instanceof String)||((String)item).isEmpty()||((String)item).length()>80||ids.contains(item))throw new ApiException(400,"照片列表无效或包含重复照片");ids.add((String)item);}
         return ids;
     }
-    private Map<String,Object> topicView(Map<String,Object> topic,Map<String,Object> actor) {
+    private Map<String,Long> publicReplyCounts(Map<String,Object> actor) {
+        Set<String> hidden=actor==null?Collections.emptySet():store.all("member_block").stream()
+            .filter(r->b(r,"active")&&s(r,"ownerId").equals(s(actor,"id")))
+            .map(r->s(r,"targetId")).collect(Collectors.toSet());
+        return store.all("forum_reply").stream()
+            .filter(r->s(r,"status").equals("approved")&&!hidden.contains(s(r,"authorId")))
+            .collect(Collectors.groupingBy(r->s(r,"topicId"),Collectors.counting()));
+    }
+    private Map<String,Object> topicView(Map<String,Object> topic,Map<String,Object> actor,long publicReplies) {
         Map<String,Object> result=publicRow(topic,actor);result.put("canModerate",policy.moderates(actor,s(topic,"category")));
         if(!s(topic,"forwardedTopicId").isEmpty()){Optional<Map<String,Object>> source=store.all("forum_topic").stream().filter(r->s(r,"id").equals(s(topic,"forwardedTopicId"))&&s(r,"status").equals("approved")&&policy.canRead(actor,s(r,"category"))&&!policy.hiddenAuthor(actor,s(r,"authorId"))).findFirst();result.put("forwarded",source.isPresent()?pick(source.get(),"id","title","content","authorName","audio","photos","category","discussionType","sourceName","sourceUrl"):map("unavailable",true));}
         result.putAll(map("pinned",s(topic,"status").equals("approved")&&b(topic,"pinned"),"hot",s(topic,"status").equals("approved")&&b(topic,"hot"),"promotionRevision",ForumPromotion.revision(topic)));
-        result.put("replyCount",store.all("forum_reply").stream().filter(r->s(r,"topicId").equals(s(topic,"id"))&&s(r,"status").equals("approved")).count());return result;
+        result.put("replyCount",publicReplies);return result;
     }
-    private Map<String,Object> replyView(Map<String,Object> reply,Map<String,Object> actor,Map<String,Object> topic){
+    private Map<String,Object> replyView(Map<String,Object> reply,Map<String,Object> actor,Map<String,Object> topic,Map<String,Map<String,Object>> byId){
         Map<String,Object> view=publicRow(reply,actor);view.put("canModerate",policy.moderates(actor,s(topic,"category")));view.put("category",s(topic,"category"));
-        if(!s(reply,"parentId").isEmpty()){Map<String,Object> parent=store.get("forum_reply",s(reply,"parentId"));view.put("quoted",s(parent,"status").equals("approved")&&!policy.hiddenAuthor(actor,s(parent,"authorId"))?pick(parent,"floor","content","authorName","audio","photos"):map("unavailable",true));}return view;
+        if(!s(reply,"parentId").isEmpty()){
+            Map<String,Object> parent=byId.get(s(reply,"parentId"));
+            view.put("quoted",parent!=null&&s(parent,"status").equals("approved")&&!policy.hiddenAuthor(actor,s(parent,"authorId"))?pick(parent,"floor","content","authorName","audio","photos"):map("unavailable",true));
+        }
+        return view;
+    }
+    // Reserve existing numbers first so displaying old rows never shifts a later valid floor.
+    private List<Map<String,Object>> numberedReplies(String topicId,boolean persist) {
+        List<Map<String,Object>> history=store.all("forum_reply").stream().filter(r->topicId.equals(s(r,"topicId")))
+            .sorted(Comparator.comparing((Map<String,Object> r)->java.time.Instant.parse(s(r,"createdAt"))).thenComparing(r->s(r,"id")))
+            .collect(Collectors.toList());
+        Set<Long> reserved=new HashSet<>();
+        Set<String> toNumber=new HashSet<>();
+        for(Map<String,Object> row:history){
+            long floor=row.get("floor") instanceof Number n?n.longValue():0;
+            if(floor<=0||!reserved.add(floor))toNumber.add(s(row,"id"));
+        }
+        long last=0;
+        for(Map<String,Object> row:history){
+            if(toNumber.contains(s(row,"id"))){
+                do {last++;} while(reserved.contains(last));
+                row.put("floor",last);
+                if(persist)store.save("forum_reply",row);
+            }else last=Math.max(last,((Number)row.get("floor")).longValue());
+        }
+        history.sort(Comparator.comparingLong(row->((Number)row.get("floor")).longValue()));
+        return history;
     }
     @GetMapping("/forum/topics") public Map<String,Object> topics(HttpServletRequest req) {
-        Map<String,Object> actor=auth.optional(req);return ApiResponse.ok(rows("forum_topic").stream().filter(x->s(x,"status").equals("approved")&&policy.canRead(actor,s(x,"category"))&&!policy.hiddenAuthor(actor,s(x,"authorId"))).sorted(ForumPromotion.order()).map(x->topicView(x,actor)).collect(Collectors.toList()));
+        Map<String,Object> actor=auth.optional(req);Map<String,Long> counts=publicReplyCounts(actor);
+        return ApiResponse.ok(rows("forum_topic").stream().filter(x->s(x,"status").equals("approved")&&policy.canRead(actor,s(x,"category"))&&!policy.hiddenAuthor(actor,s(x,"authorId"))).sorted(ForumPromotion.order()).map(x->topicView(x,actor,counts.getOrDefault(s(x,"id"),0L))).collect(Collectors.toList()));
     }
     @GetMapping("/my/forum") public Map<String,Object> myTopics(HttpServletRequest req) {
-        Map<String,Object> actor=auth.require(req);return ApiResponse.ok(rows("forum_topic").stream().filter(x->owner(x,actor)).map(x->topicView(x,actor)).collect(Collectors.toList()));
+        Map<String,Object> actor=auth.require(req);Map<String,Long> counts=publicReplyCounts(actor);
+        return ApiResponse.ok(rows("forum_topic").stream().filter(x->owner(x,actor)).map(x->topicView(x,actor,counts.getOrDefault(s(x,"id"),0L))).collect(Collectors.toList()));
     }
     @GetMapping("/forum/topics/{id}") public Map<String,Object> topic(@PathVariable String id,HttpServletRequest req) {
         Map<String,Object> actor=auth.optional(req),topic=store.get("forum_topic",id);
         policy.participating(actor,s(topic,"category"),false);
         if(s(topic,"status").equals("deleted")||policy.hiddenAuthor(actor,s(topic,"authorId"))||!visible(topic,actor))throw new ApiException(404,"话题不存在或尚未公开");
-        return ApiResponse.ok(map("topic",topicView(topic,actor),"replies",rows("forum_reply").stream().filter(x->s(x,"topicId").equals(id)&&(visible(x,actor)||policy.moderates(actor,s(topic,"category")))&&!policy.hiddenAuthor(actor,s(x,"authorId"))).sorted(Comparator.comparing(x->s(x,"createdAt"))).map(x->replyView(x,actor,topic)).collect(Collectors.toList())));
+        List<Map<String,Object>> history=numberedReplies(id,false);
+        Map<String,Map<String,Object>> byId=history.stream().collect(Collectors.toMap(r->s(r,"id"),r->r));
+        List<Map<String,Object>> replies=history.stream().filter(x->(visible(x,actor)||policy.moderates(actor,s(topic,"category")))&&!policy.hiddenAuthor(actor,s(x,"authorId")))
+            .map(x->replyView(x,actor,topic,byId)).collect(Collectors.toList());
+        long publicReplies=replies.stream().filter(r->s(r,"status").equals("approved")).count();
+        return ApiResponse.ok(map("topic",topicView(topic,actor,publicReplies),"replies",replies));
     }
     @PostMapping("/forum/topics") public Map<String,Object> createTopic(@RequestBody Map<String,Object> input,HttpServletRequest req) {
         store.lockWrites();Map<String,Object> actor=approvedMember(req);auth.limit("forum:"+s(actor,"id"),20);Map<String,Object> topic=author(actor);
@@ -85,8 +131,9 @@ public class CommunityController {
         policy.participating(actor,s(topic,"category"),true);if(policy.blocked(s(actor,"id"),s(topic,"authorId")))throw new ApiException(403,"拉黑后不能向对方的话题回复");
         String audioId=text(input,"audioId",0,80);List<String> photos=photoIds(input);
         auth.limit("reply:"+s(actor,"id"),30);Map<String,Object> reply=author(actor);reply.putAll(map("topicId",id,"content",text(input,"content",audioId.isEmpty()&&photos.isEmpty()?2:0,2000)));
-        List<Map<String,Object>> history=store.all("forum_reply").stream().filter(r->s(r,"topicId").equals(id)).sorted(Comparator.comparing(r->s(r,"createdAt"))).collect(Collectors.toList());int floor=0;for(Map<String,Object> old:history){floor++;if(!old.containsKey("floor")){old.put("floor",floor);store.save("forum_reply",old);}}
-        reply.put("floor",floor+1);String parent=text(input,"parentId",0,80);
+        List<Map<String,Object>> history=numberedReplies(id,true);
+        long last=history.isEmpty()?0:((Number)history.getLast().get("floor")).longValue();
+        reply.put("floor",last+1);String parent=text(input,"parentId",0,80);
         if(!parent.isEmpty()) {
             Map<String,Object> quoted=store.get("forum_reply",parent);
             if(!s(quoted,"topicId").equals(id)||!s(quoted,"status").equals("approved")||policy.hiddenAuthor(actor,s(quoted,"authorId")))throw new ApiException(400,"引用的楼层已不可用");
@@ -100,6 +147,7 @@ public class CommunityController {
     @PostMapping("/forum/topics/{id}/lock") public Map<String,Object> lock(@PathVariable String id,HttpServletRequest req) {
         store.lockWrites();Map<String,Object> actor=auth.require(req),topic=store.get("forum_topic",id);
         if(!owner(topic,actor)&&!policy.moderates(actor,s(topic,"category")))throw new ApiException(403,"只有作者或组织者可以关闭话题");
+        if(b(topic,"locked"))return ApiResponse.ok(topic);
         topic.put("locked",true);store.save("forum_topic",topic);auth.audit(actor,"forum.lock",id);return ApiResponse.ok(topic);
     }
     @GetMapping("/admin/forum") public Map<String,Object> manageForum(HttpServletRequest req) {

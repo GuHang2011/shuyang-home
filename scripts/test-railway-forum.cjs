@@ -93,6 +93,71 @@ test('unmount discards an in-flight detail', async () => {
   const pending = deferred(), h = harness(p => p === '/forum/topics/rail' ? pending.promise : undefined);const task = h.forum.detail({ id: 'rail' });h.dispose();pending.resolve({ topic: topic('rail'), replies: [] });await task;assert.equal(h.forum.selected.value, null);
 });
 
+const railTopic = topic('rail'), railFloor = { id: 'floor', topicId: 'rail', status: 'approved', floor: 1 };
+const railDetail = () => ({topic: railTopic, replies: [railFloor]});
+for (const [field, value] of [['tab','hot'], ['query','意见'], ['category',OTHER], ['discussionType','提问求证'], ['sort','replies']]) {
+  test('changing ' + field + ' keeps the list when an earlier detail arrives', async () => {
+    const pending = deferred(), h = harness(() => pending.promise), f = h.forum;
+    try {
+      const task = f.detail(railTopic);
+      f[field].value = value;
+      pending.resolve(railDetail());
+      await task;
+      assert.equal(f.selected.value, null);assert.equal(f[field].value, value);
+    } finally { h.dispose(); }
+  });
+}
+test('a failed detail from before a filter change does not show an old error', async () => {
+  const pending = deferred(), h = harness(() => pending.promise), f = h.forum;
+  try {
+    const task = f.detail(railTopic);f.tab.value = 'hot';
+    pending.reject(Error('old detail error'));await task;
+    assert.equal(f.error.value, '');
+  } finally { h.dispose(); }
+});
+for (const failure of [false, true]) {
+  test('reopened topic keeps new draft and quote after an old reply ' + (failure ? 'fails' : 'succeeds'), async () => {
+    const pending = deferred(), h = harness((p,m) => m === 'POST' ? pending.promise : p === '/forum/topics/rail' ? railDetail() : undefined), f = h.forum;
+    try {
+      await f.detail(railTopic);f.reply.value = '第一条回复';const task = f.respond();
+      f.selected.value = null;await f.detail(railTopic);
+      f.reply.value = '新写的回复';f.quoted.value = f.replies.value[0];f.replyAudio.value = {id:'clip'};f.replyPhotos.value = [{id:'photo'}];
+      if (failure) pending.reject(Error('old reply error'));else pending.resolve({});
+      await task;
+      assert.equal(f.reply.value, '新写的回复');assert.equal(f.quoted.value.id, 'floor');assert.equal(f.replyAudio.value.id, 'clip');assert.equal(f.replyPhotos.value.length, 1);
+      assert.equal(f.error.value, '');assert.equal(f.message.value, '');assert.equal(f.selected.value.id, 'rail');assert.equal(f.busy.value, false);
+    } finally { h.dispose(); }
+  });
+}
+test('typing the next reply during send keeps the new text', async () => {
+  const pending = deferred(), h = harness((p,m) => m === 'POST' ? pending.promise : p === '/forum/topics/rail' ? railDetail() : undefined), f = h.forum;
+  try {
+    await f.detail(railTopic);f.reply.value = '第一条回复';const task = f.respond();f.reply.value = '第二条草稿';
+    pending.resolve({});await task;
+    assert.equal(f.reply.value, '第二条草稿');assert.equal(f.selected.value.id, 'rail');assert.equal(f.message.value, '回复已提交审核');
+  } finally { h.dispose(); }
+});
+test('deleting a single floor keeps its topic open and updates quote eligibility', async () => {
+  let removed = false;
+  const h = harness((p,m) => {
+    if (p === '/forum/replies/floor/delete' && m === 'POST') { removed = true;return {}; }
+    if (p === '/forum/topics/rail') return {topic: railTopic, replies: removed ? [{...railFloor, status:'deleted'}] : [railFloor]};
+  }), f = h.forum;
+  try {
+    await f.detail(railTopic);f.reply.value = '手头正在写的回复';f.quoted.value = f.replies.value[0];
+    f.ask(f.replies.value[0], 'delete', 'replies');f.note.value = '重复楼层';await f.perform();
+    assert.equal(f.selected.value?.id, 'rail');assert.equal(f.replies.value[0].status, 'deleted');
+    assert.equal(f.quoted.value, null);assert.equal(f.reply.value, '手头正在写的回复');
+  } finally { h.dispose(); }
+});
+test('review requests include the status the moderator saw', async () => {
+  const h = harness(), f = h.forum;
+  try {
+    f.ask(topic('rail', RAILWAY, {status:'hidden'}), 'approved');await f.perform();
+    assert.equal(h.calls.find(call => call.m === 'POST').b.expectedStatus, 'hidden');
+  } finally { h.dispose(); }
+});
+
 function audioHarness(platform, download = async () => platform === 'web' ? {} : 'blob:voice') {
   const compiler = require(path.join(root, 'node_modules/@vue/compiler-sfc'));
   const unmounts = [], hidden = [], events = {}, revoked = [], props = vue.reactive({ attachment: { id: 'voice' }, active: true });

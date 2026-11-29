@@ -40,6 +40,92 @@ async function run() {
   const section=async (p,name)=>p.locator('.rail-section-tabs').getByText(name,{exact:name!=='资讯与解读'}).click();
   const openRail=async(p,mobile)=>{await p.goto(base+(mobile?'/#/pages/index/index?section=railway':'/shuyang-home/#railway'));await p.reload();await expect(p.locator('.railway-hub')).toBeVisible();};
   const switchActor=async(p,actor)=>{await Promise.all([p.waitForEvent('load'),p.getByLabel('演示身份',{exact:true}).selectOption(actor)]);await openRail(p,false);};
+  // Deliver an actual isolated fixture response only after the user has navigated away.
+  async function delayedResponse(p, endpoint, start, navigate) {
+    const pattern = '**' + endpoint;
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const handler = async route => {
+      const response = await route.fetch();
+      await gate;
+      await route.fulfill({ response });
+    };
+    await p.route(pattern, handler);
+    try {
+      const requested = p.waitForRequest(request => new URL(request.url()).pathname === endpoint);
+      await start();
+      await requested;
+      await navigate();
+      const delivered = p.waitForResponse(r => new URL(r.url()).pathname === endpoint);
+      release();
+      await (await delivered).finished();
+      await p.waitForLoadState('networkidle');
+    } finally {
+      release();
+      await p.unroute(pattern, handler);
+    }
+  }
+  async function checkMobileDiscussion(p, forum) {
+    const title = '你更关心哪些站点接驳问题？（演示）', id = 'demo-rail-transfer';
+    const endpoint = '/api/forum/topics/' + id;
+    const open = () => click(forum.locator('.forum-topic'), title);
+    const back = () => click(forum, '← 返回话题列表');
+    const tabs = forum.locator('.forum-tabs'), filters = forum.locator('.forum-railway-filters');
+    const editor = forum.locator('.form-page .field').filter({hasText:'发表回复'}).locator('textarea');
+    await click(tabs, '全部话题');
+    await delayedResponse(p, endpoint, open, () => click(filters, '返乡出行'));
+    await expect(filters.getByText('返乡出行', {exact:true})).toHaveAttribute('aria-pressed', 'true');
+    await expect(forum.locator('.forum-topic')).toHaveCount(1);
+    await expect(forum.locator('.forum-topic')).toContainText('返乡前，怎样核对车站和换乘时间');
+    check('H5 changing the discussion category while a topic loads preserves the new list');
+    await click(filters, '全部');
+
+    const first = '周末返乡，关心下车后乘公交回家的接驳时间。';
+    const draft = '如果公交接驳时刻调整，大家可以在这里补充官方来源。';
+    await open();
+    await editor.fill(first);
+    await delayedResponse(p, endpoint + '/replies', () => click(forum, '提交回复'), async () => {
+      await back();
+      await open();
+      await editor.fill(draft);
+    });
+    await expect(editor).toHaveValue(draft);
+    await expect(forum.getByText('回复已提交审核', {exact:true})).toHaveCount(0);
+    const original = state.replies.filter(row => row.topicId === id && row.content === first);
+    expect(original).toHaveLength(1);
+    expect(original[0].status).toBe('pending');
+    check('H5 reopening the same topic during a pending reply preserves the new draft');
+
+    await back();
+    await click(tabs, '版主管理');
+    await click(forum, '刷新话题');
+    const queued = forum.locator(':scope > .panel').filter({hasText:first});
+    await click(queued, '审核通过');
+    await click(forum.locator('.form-page'), '确认操作');
+    await expect(queued).toContainText('已通过');
+    await click(tabs, '全部话题');
+    await open();
+    const floor = text => forum.locator(':scope > .panel').filter({has: p.locator('.topic-body').filter({hasText:text})});
+    await click(floor(first), '引用回复');
+    await expect(forum.locator('.form-page .quoted-post')).toContainText('回复 1楼');
+    await editor.fill(draft);
+    await click(forum, '提交回复');
+    const second = floor(draft);
+    await expect(second).toContainText('2 楼');
+    await expect(second.locator('.quoted-post')).toContainText(first);
+    await expect(second).toContainText('待审核');
+    await second.scrollIntoViewIfNeeded();
+    await p.screenshot({path: path.join(out, 'h5-quoted-reply.png'), animations:'disabled'});
+    check('H5 approves a floor then publishes a quoted reply with the original author, floor and text');
+    await click(second, '删除');
+    await forum.locator('.form-page textarea').fill('撤回这条测试回复');
+    await click(forum.locator('.form-page'), '确认操作');
+    await expect(forum.getByText('← 返回话题列表', {exact:true})).toBeVisible();
+    await expect(floor(first)).toContainText('1 楼');
+    await expect(forum.getByText('此层回复已删除', {exact:true})).toBeVisible();
+    expect(state.replies.filter(row => row.topicId === id).map(row => [row.floor, row.status])).toEqual([[1,'approved'], [2,'deleted']]);
+    check('H5 deleting one reply preserves the open topic, original floor and deleted-floor marker');
+  }
   async function fit(p,label) {
     await expect.poll(()=>p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
     const overflow=await p.locator('.railway-hub button, .railway-hub uni-button, .railway-hub input, .railway-hub textarea, .railway-hub select').evaluateAll(els=>els.filter(el=>el.getClientRects().length).filter(el=>{
@@ -213,6 +299,7 @@ async function run() {
         await expect(forum.locator('.forum-heading').getByText('＋ 发起话题',{exact:true})).toBeVisible();
         expect(state.topics.find(t=>t.id==='demo-rail-rules').status).toBe('approved');
         check('H5 moderation confirmation hides new-topic action and cancel restores the list');
+        await checkMobileDiscussion(page, forum);
       }
       await context.close();
     }
