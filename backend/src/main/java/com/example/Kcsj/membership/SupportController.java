@@ -84,7 +84,7 @@ public class SupportController {
         Map<String,Object> result=new LinkedHashMap<>(row);
         boolean requester=s(row,"requesterId").equals(s(actor,"id"));
         Map<String,Object> peer=store.get("user",s(row,requester?"recipientId":"requesterId"));
-        boolean shared=s(row,"status").equals("accepted")&&contactMember(actor)&&contactMember(peer)&&!policy.blocked(s(actor,"id"),s(peer,"id"));
+        boolean shared=s(row,"status").equals("accepted")&&policy.canShareContact(actor,peer);
         if(!shared)result.remove(requester?"recipientContact":"requesterContact");
         return result;
     }

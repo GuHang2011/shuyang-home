@@ -29,6 +29,15 @@ public class ForumPolicy {
     public boolean moderates(Map<String,Object> actor,String board){return auth.isStaff(actor)||(actor!=null&&b(actor,"enabled")&&s(actor,"status").equals("approved")&&s(actor,"role").equals("moderator")&&actor.get("forumBoards") instanceof List&&((List<?>)actor.get("forumBoards")).contains(board));}
     public void requireModerator(Map<String,Object> actor,String board){if(!moderates(actor,board))throw new ApiException(403,"你没有该板块的管理权限");}
     public boolean blocked(String first,String second){return store.all("member_block").stream().anyMatch(r->b(r,"active")&&((s(r,"ownerId").equals(first)&&s(r,"targetId").equals(second))||(s(r,"ownerId").equals(second)&&s(r,"targetId").equals(first))));}
+    public boolean canShareContact(Map<String,Object> actor,Map<String,Object> peer){
+        return b(actor,"enabled")&&s(actor,"status").equals("approved")&&b(peer,"enabled")&&s(peer,"status").equals("approved")&&!blocked(s(actor,"id"),s(peer,"id"));
+    }
+    // Both the forum and the work centre check board access before projecting a topic.
+    public boolean topicVisibleOnBoard(Map<String,Object> topic,Map<String,Object> actor){
+        String status=s(topic,"status");
+        if(topic.isEmpty()||status.equals("deleted")||hiddenAuthor(actor,s(topic,"authorId")))return false;
+        return status.equals("approved")||(actor!=null&&s(topic,"authorId").equals(s(actor,"id")))||moderates(actor,s(topic,"category"));
+    }
     public boolean hiddenAuthor(Map<String,Object> actor,String author){return actor!=null&&store.all("member_block").stream().anyMatch(r->b(r,"active")&&s(r,"ownerId").equals(s(actor,"id"))&&s(r,"targetId").equals(author));}
     public boolean canRead(Map<String,Object> actor,String board){
         if(actor==null)return true;

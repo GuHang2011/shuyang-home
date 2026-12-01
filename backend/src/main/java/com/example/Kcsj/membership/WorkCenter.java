@@ -93,7 +93,12 @@ public class WorkCenter {
         if(kind.equals("crowd_pledge"))return status.equals("pledged")?"waiting":"done";
         return status.equals("pending")?"waiting":"done";
     }
-    private Map<String,Object> item(String kind,Map<String,Object> r,Map<String,Object> a,boolean manage) {
+    private Map<String,Object> visibleWorkTopic(String kind,Map<String,Object> row,Map<String,Object> actor,boolean manage){
+        if(!kind.startsWith("forum_"))return Collections.emptyMap();
+        Map<String,Object> topic=kind.equals("forum_topic")?row:related("forum_topic",s(row,"topicId"));
+        return manage||forum.topicVisibleOnBoard(topic,actor)?topic:Collections.emptyMap();
+    }
+    private Map<String,Object> item(String kind,Map<String,Object> r,Map<String,Object> a,boolean manage,Map<String,Object> topic) {
         String title=s(r,"title"),state=s(r,"status"),deadline="";
         if(kind.equals("life_entry")){if(!lifeReadable(r,a)){title="服务内容暂不可用";state="unavailable";}else if(LifeRules.expired(r))state="expired";else if(state.equals("open"))state="可参与";else if(state.equals("working"))state="处理中";else if(state.equals("confirming"))state="待求助者确认";}
         if(kind.equals("user"))title=manage?s(r,"name")+"的入会申请":"我的入会申请";
@@ -103,7 +108,7 @@ public class WorkCenter {
         if(kind.equals("exchange"))title=s(r,"resourceTitle");
         if(kind.equals("contact_exchange"))title=mine(r,a,"requesterId")?"与"+s(r,"recipientName")+"交换联系方式":"来自"+s(r,"requesterName")+"的联系申请";
         if(kind.equals("crowd_pledge"))title=s(r,"projectTitle");
-        if(kind.equals("forum_reply"))title="回帖："+s(related("forum_topic",s(r,"topicId")),"title");
+        if(kind.equals("forum_reply"))title=topic.isEmpty()?"回帖：原主题暂不可用":"回帖："+s(topic,"title");
         if(title.isEmpty())title=KINDS.get(kind);
         return map("id",s(r,"id"),"kind",kind,"kindLabel",KINDS.get(kind),"title",title,"state",label(state),"section",manage?"action":section(kind,r,a),
             "updatedAt",time(r),"createdAt",s(r,"createdAt"),"deadline",deadline,"waitingSince",kind.equals("post")&&s(r,"draftStatus").equals("pending")?time(r):s(r,"createdAt"));
@@ -113,7 +118,7 @@ public class WorkCenter {
         if(!kind.equals("all")&&!KINDS.containsKey(kind))throw new ApiException(400,"事项类型无效");
         if(!Arrays.asList("all","action","waiting","upcoming","done","overdue").contains(filter)||page<1||page>100000)throw new ApiException(400,"筛选或页码无效");
         List<Map<String,Object>> items=new ArrayList<>();
-        for(String k:KINDS.keySet())for(Map<String,Object> row:store.all(k))if(permitted(k,row,actor,manage)&&(!manage||pending(k,row)))items.add(item(k,row,actor,manage));
+        for(String k:KINDS.keySet())for(Map<String,Object> row:store.all(k))if(permitted(k,row,actor,manage)&&(!manage||pending(k,row)))items.add(item(k,row,actor,manage,visibleWorkTopic(k,row,actor,manage)));
         Map<String,Object> counts=map("all",items.size());for(String section:Arrays.asList("action","waiting","upcoming","done"))counts.put(section,items.stream().filter(i->s(i,"section").equals(section)).count());
         List<Map<String,Object>> filtered=items.stream().filter(i->kind.equals("all")||s(i,"kind").equals(kind)).filter(i->filter.equals("all")||s(i,"section").equals(filter)||filter.equals("overdue")&&!s(i,"waitingSince").isEmpty()&&Instant.parse(s(i,"waitingSince")).isBefore(Instant.now().minusSeconds(86400))).collect(Collectors.toList());
         Comparator<Map<String,Object>> order=manage?Comparator.comparing(i->s(i,"waitingSince")):Comparator.comparingInt((Map<String,Object> i)->Arrays.asList("action","waiting","upcoming","done").indexOf(s(i,"section"))).thenComparing(i->s(i,"deadline").isEmpty()?"9999":s(i,"deadline")).thenComparing((Map<String,Object> i)->s(i,"updatedAt"),Comparator.reverseOrder());
@@ -128,7 +133,8 @@ public class WorkCenter {
     @SuppressWarnings("unchecked") public Map<String,Object> target(Map<String,Object> actor,String kind,String id,boolean manage) {
         if(!KINDS.containsKey(kind))throw new ApiException(404,"事项不可用");Map<String,Object> r=store.get(kind,id);
         if(!permitted(kind,r,actor,manage))throw new ApiException(404,"事项不存在或你已无权查看");
-        Map<String,Object> result=item(kind,r,actor,manage),display=new LinkedHashMap<>(r);
+        Map<String,Object> topic=visibleWorkTopic(kind,r,actor,manage);
+        Map<String,Object> result=item(kind,r,actor,manage,topic),display=new LinkedHashMap<>(r);
         List<Map<String,Object>> fields=new ArrayList<>(),actions=new ArrayList<>();String status=s(r,"status");
         if(kind.equals("life_entry")){
             result.put("navigate","life");result.put("lifeTab",lifeReadable(r,actor)?"":"tasks");
@@ -139,7 +145,11 @@ public class WorkCenter {
         if(kind.equals("post")&&manage&&s(r,"draftStatus").equals("pending")){display.putAll((Map<String,Object>)r.get("editDraft"));field(fields,"本次审核","发布者提交的修改；审核通过前公开内容保持原版本");result.put("title",s(display,"title"));}
         if(kind.equals("user")){for(String[] f:new String[][]{{"name","姓名"},{"hometown","家乡"},{"district","现居地"},{"industry","行业"},{"bio","介绍"},{"reviewNote","审核说明"}})field(fields,f[1],r.get(f[0]));if(!manage)result.put("navigate","profile");}
         else if(kind.equals("signup")){
-            Map<String,Object> event=related("event",s(r,"eventId"));if(event.isEmpty())field(fields,"记录说明","关联活动已不可用，请联系组织者核对；其他事项可正常处理。");field(fields,"集合地点",event.get("location"));field(fields,"开始时间（北京时间）",event.get("startsAt"));field(fields,"结束时间（北京时间）",event.get("endsAt"));field(fields,"活动介绍",event.get("description"));field(fields,"已核定志愿时长",r.get("hours"));
+            Map<String,Object> event=related("event",s(r,"eventId"));if(event.isEmpty())field(fields,"记录说明","关联活动已不可用，请联系组织者核对；其他事项可正常处理。");field(fields,"集合地点",event.get("location"));field(fields,"开始时间（北京时间）",event.get("startsAt"));field(fields,"结束时间（北京时间）",event.get("endsAt"));field(fields,"活动介绍",event.get("description"));
+            if(status.equals("checked_in")&&s(event,"category").equals("公益志愿")){
+                if(s(r,"checkinMethod").equals("location")&&!b(r,"hoursFinalized"))field(fields,"志愿时长","待核定");
+                else field(fields,"已核定志愿时长",r.get("hours"));
+            }
             if(status.equals("registered")&&s(event,"status").equals("published")&&!before(s(event,"startsAt")))actions.add(action("取消报名","/events/"+s(r,"eventId")+"/cancel-signup",map(),"","",0));
             if(status.equals("registered")&&s(event,"status").equals("published")){result.put("navigate","checkin");result.put("event",pick(event,"id","title","startsAt","endsAt","location"));}
         } else if(kind.equals("order")) {
@@ -153,9 +163,13 @@ public class WorkCenter {
             boolean resource=kind.equals("exchange"),receiver=mine(r,actor,resource?"ownerId":"recipientId");String url=(resource?"/exchanges/":"/contact-exchanges/")+id+"/action";
             field(fields,"申请来意",r.get("message"));field(fields,"申请人",r.get("requesterName"));field(fields,resource?"资源主人":"接收人",r.get(resource?"ownerName":"recipientName"));
             if(resource){field(fields,"申请人联系方式",r.get("contact"));field(fields,"资源主人联系方式",r.get("ownerContact"));field(fields,"主人已确认交付",b(r,"ownerConfirmed")?"是":"否");field(fields,"申请人已确认交付",b(r,"requesterConfirmed")?"是":"否");}
-            else if(status.equals("accepted")){field(fields,"对方联系方式",r.get(receiver?"requesterContact":"recipientContact"));}
+            boolean canShare=!resource&&forum.canShareContact(actor,related("user",s(r,receiver?"requesterId":"recipientId")));
+            if(canShare&&status.equals("accepted"))field(fields,"对方联系方式",r.get(receiver?"requesterContact":"recipientContact"));
             if(status.equals("pending")) {
-                if(receiver){actions.add(action("接受申请",url,map("action","accept"),resource?"":"contact",resource?"":"本次愿意分享的联系方式",resource?0:2));actions.add(action("拒绝申请",url,map("action","reject"),"","",0));}
+                if(receiver){
+                    if(resource||canShare)actions.add(action("接受申请",url,map("action","accept"),resource?"":"contact",resource?"":"本次愿意分享的联系方式",resource?0:2));
+                    actions.add(action("拒绝申请",url,map("action","reject"),"","",0));
+                }
                 else actions.add(action("取消申请",url,map("action","cancel"),"","",0));
             }
             if(status.equals("accepted")) {
@@ -169,7 +183,11 @@ public class WorkCenter {
         } else {
             for(String[] f:new String[][]{{"authorName","发布者"},{"category","分类"},{"district","片区"},{"content","内容"},{"description","介绍"},{"offering","可以提供"},{"seeking","希望获得"},{"purpose","用途"},{"goal","目标数量"},{"unit","单位"},{"location","地点"},{"capacity","人数上限"},{"startsAt","开始时间（北京时间）"},{"endsAt","结束时间（北京时间）"},{"expiresAt","有效期至（北京时间）"},{"sponsor","广告主"},{"placement","展示位置"},{"url","原文网址"},{"contact","联系信息"},{"reviewNote","审核说明"},{"draftNote","修改审核说明"},{"resolutionNote","进度说明"}})field(fields,f[1],display.get(f[0]));
             if(kind.startsWith("forum_")) { // Inspect media in the existing forum before making a decision.
-                result.put("navigate","forum");if(kind.equals("forum_reply"))result.put("topicId",s(r,"topicId"));field(fields,"附件提示","图片、语音、引用及转发内容请到原论坛查看后审核");
+                if(!topic.isEmpty()){
+                    result.put("navigate","forum");
+                    if(kind.equals("forum_reply"))result.put("topicId",s(topic,"id"));
+                    field(fields,"附件提示","图片、语音、引用及转发内容请到原论坛查看后审核");
+                } else field(fields,"说明","原主题暂不可用，可在此查看自己的事项记录。");
             }
             if(kind.equals("post")&&!manage&&!status.equals("closed")) {
                 Map<String,Object> edit=new LinkedHashMap<>(r);if(r.get("editDraft") instanceof Map)edit.putAll((Map<String,Object>)r.get("editDraft"));

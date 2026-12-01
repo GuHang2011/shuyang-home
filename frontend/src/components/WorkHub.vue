@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { ElAlert } from 'element-plus/es/components/alert/index';
 import { ElButton } from 'element-plus/es/components/button/index';
 import { ElEmpty } from 'element-plus/es/components/empty/index';
@@ -16,8 +16,13 @@ const emit = defineEmits<{ (e: 'updated'): void; (e: 'navigate', target: Row): v
 const { rows, total, page, pages, counts, filter, kind, filters, loading, busy, error, detailError, message, selected, pending, form, editing, editForm, opening, target, allowed, load, open, clearDetail, choose, edit, submit, markRead, selectFilter, selectKind, turn } = useWorkCenter(() => props.user, () => props.mode, api, () => emit('updated'));
 const heading = computed(() => props.mode === 'mine' ? '我的事项' : props.mode === 'manage' ? '管理待办总览' : '业务通知');
 const detailPanel = ref<HTMLElement | null>(null);
-async function openItem(row: Row) { await open(row);await nextTick();detailPanel.value?.focus();detailPanel.value?.scrollIntoView({ block: 'start', behavior: 'smooth' }); }
-watch(() => props.target, value => { if (value) openItem(value); }, { immediate: true });
+watch(target, row => {
+  if (row && detailPanel.value) {
+    detailPanel.value.focus({ preventScroll: true });
+    detailPanel.value.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  }
+}, { flush: 'post' });
+watch(() => props.target, value => { if (value) open(value); }, { immediate: true });
 function value(row: Row) { return row.label.includes('北京时间') ? formatTime(row.value) + ' · 北京时间' : row.value; }
 </script>
 <template>
@@ -29,10 +34,10 @@ function value(row: Row) { return row.label.includes('北京时间') ? formatTim
       <section v-if="target" ref="detailPanel" class="work-detail" tabindex="-1" aria-label="事项详情">
         <ElButton :disabled="busy" @click="clearDetail">返回列表</ElButton><p v-if="opening" role="status">正在核对事项当前状态…</p>
         <ElAlert v-if="detailError" :title="detailError" type="error" :closable="false" show-icon />
-        <ElButton v-if="detailError && !busy" @click="openItem(target)">重新加载详情</ElButton>
+        <ElButton v-if="detailError && !busy" @click="open(target)">重新加载详情</ElButton>
         <template v-if="selected"><div class="work-title"><h3>{{ selected.title }}</h3><ElTag>{{ selected.state }}</ElTag></div>
           <dl><div v-for="(field,index) in selected.fields" :key="index"><dt>{{ field.label }}</dt><dd>{{ value(field) }}</dd></div></dl>
-          <div v-if="!pending && !editing" class="work-actions"><ElButton v-for="action in selected.actions" :key="action.label" :disabled="busy" type="primary" plain @click="choose(action)">{{ action.label }}</ElButton><ElButton v-if="selected.editForm" @click="edit">修改内容／续期</ElButton><ElButton v-if="selected.navigate" @click="emit('navigate', selected)">{{ selected.navigate === 'life' ? '查看服务与处理进度' : selected.navigate === 'profile' ? '修改会员资料' : selected.navigate === 'forum' ? '查看论坛原内容' : '前往签到' }}</ElButton></div>
+          <div v-if="!pending && !editing" class="work-actions"><ElButton v-for="action in selected.actions" :key="action.label" :disabled="busy" type="primary" plain @click="choose(action)">{{ action.label }}</ElButton><ElButton v-if="selected.editForm" :disabled="busy" @click="edit">修改内容／续期</ElButton><ElButton v-if="selected.navigate" @click="emit('navigate', selected)">{{ selected.navigate === 'life' ? '查看服务与处理进度' : selected.navigate === 'profile' ? '修改会员资料' : selected.navigate === 'forum' ? '查看论坛原内容' : '前往签到' }}</ElButton></div>
           <ElForm v-if="pending" label-position="top" class="work-confirm" @submit.prevent="submit"><h3>{{ pending.label }}</h3><p>{{ pending.hint || '请核对当前记录后确认操作。' }}</p><ElFormItem v-if="pending.field" :label="pending.hint"><ElInput v-model="form[pending.field]" type="textarea" :maxlength="pending.max" :aria-label="pending.hint" :rows="3" show-word-limit /></ElFormItem><div class="work-actions"><ElButton type="primary" native-type="submit" :loading="busy">确认操作</ElButton><ElButton :disabled="busy" @click="pending = null">返回</ElButton></div></ElForm>
           <ElForm v-if="editing" label-position="top" class="work-confirm" @submit.prevent="submit"><h3>修改互助信息</h3><p>修改提交审核；审核通过前保留原公开内容。</p><ElFormItem label="标题"><ElInput v-model="editForm.title" aria-label="互助标题" maxlength="80" /></ElFormItem><ElFormItem label="分类"><ElSelect v-model="editForm.category" aria-label="互助分类"><ElOption v-for="item in postCategories" :key="item" :label="item" :value="item" /></ElSelect></ElFormItem><ElFormItem label="片区"><ElInput v-model="editForm.district" aria-label="互助片区" maxlength="50" placeholder="例如苏州吴中；无需详细住址" /></ElFormItem><ElFormItem label="内容"><ElInput v-model="editForm.content" type="textarea" aria-label="互助内容" :rows="5" maxlength="3000" show-word-limit /></ElFormItem><ElFormItem label="联系信息（仅审核会员可见）"><ElInput v-model="editForm.contact" aria-label="互助联系信息" maxlength="80" /></ElFormItem><ElFormItem label="有效期"><ElSelect v-model="editForm.validDays" aria-label="互助有效期"><ElOption v-for="days in [7,30,90]" :key="days" :label="days + '天'" :value="days" /></ElSelect></ElFormItem><div class="work-actions"><ElButton type="primary" native-type="submit" :loading="busy">提交修改审核</ElButton><ElButton :disabled="busy" @click="editing = false">取消编辑</ElButton></div></ElForm>
         </template>
@@ -40,7 +45,7 @@ function value(row: Row) { return row.label.includes('北京时间') ? formatTim
       <template v-else><div class="work-filters"><div class="work-tabs" aria-label="事项筛选"><ElButton v-for="item in filters" :key="item.id" :type="filter === item.id ? 'primary' : 'default'" :disabled="busy" :aria-pressed="filter === item.id" @click="selectFilter(item.id)">{{ item.label }}<span v-if="mode === 'mine' && counts[item.id] != null"> {{ counts[item.id] }}</span></ElButton></div><ElSelect v-if="mode !== 'notices'" :model-value="kind" aria-label="事项类型" :disabled="busy" @change="selectKind"><ElOption v-for="item in workKinds" :key="item.id" :label="item.label" :value="item.id" /></ElSelect><ElButton v-else :disabled="busy || loading || !!error || !total" @click="markRead()">将本次查询之前的通知标为已读</ElButton></div>
         <ElAlert v-if="error" :title="error" type="error" :closable="false" show-icon /><p v-if="loading" role="status">正在加载…</p><p v-else-if="!error" class="work-count">共 {{ total }} 条</p>
         <ElEmpty v-if="!loading && !error && !rows.length" :description="mode === 'notices' ? '暂无符合条件的通知' : mode === 'manage' ? '当前筛选下没有待办' : '暂无符合条件的事项'" />
-        <article v-for="row in rows" :key="row.kind + row.id" class="work-row"><div><ElTag v-if="mode !== 'notices'" effect="plain">{{ row.kindLabel }}</ElTag><ElTag v-else :type="row.read ? 'info' : 'warning'">{{ row.read ? '已读' : '未读' }}</ElTag><h3>{{ row.title || row.message }}</h3><p v-if="row.deadline">安排时间：{{ formatTime(row.deadline) }} · 北京时间</p><p>{{ mode === 'manage' ? '提交于 ' : '更新于 ' }}{{ formatTime(mode === 'manage' ? row.waitingSince : row.updatedAt || row.createdAt) }}</p></div><div class="work-row-actions"><ElTag v-if="row.state">{{ row.state }}</ElTag><ElButton type="primary" plain :disabled="busy" @click="openItem(row)">查看详情</ElButton><ElButton v-if="mode === 'notices' && !row.read" :disabled="busy" @click="markRead(row)">标为已读</ElButton></div></article>
+        <article v-for="row in rows" :key="row.kind + row.id" class="work-row"><div><ElTag v-if="mode !== 'notices'" effect="plain">{{ row.kindLabel }}</ElTag><ElTag v-else :type="row.read ? 'info' : 'warning'">{{ row.read ? '已读' : '未读' }}</ElTag><h3>{{ row.title || row.message }}</h3><p v-if="row.deadline">安排时间：{{ formatTime(row.deadline) }} · 北京时间</p><p>{{ mode === 'manage' ? '提交于 ' : '更新于 ' }}{{ formatTime(mode === 'manage' ? row.waitingSince : row.updatedAt || row.createdAt) }}</p></div><div class="work-row-actions"><ElTag v-if="row.state">{{ row.state }}</ElTag><ElButton type="primary" plain :disabled="busy" @click="open(row)">查看详情</ElButton><ElButton v-if="mode === 'notices' && !row.read" :disabled="busy" @click="markRead(row)">标为已读</ElButton></div></article>
         <ElPagination v-if="pages > 1" :current-page="page" :page-size="20" :total="total" :pager-count="5" layout="prev, pager, next" :disabled="loading || busy" @current-change="turn" />
       </template>
     </template>

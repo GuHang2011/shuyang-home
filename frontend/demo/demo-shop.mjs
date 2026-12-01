@@ -1,3 +1,5 @@
+import { notifyMember } from './demo-work.mjs';
+
 const reject = message => { throw new Error(message); };
 const revision = product => product.stockRevision ?? 0;
 const placedOrders = ['confirmed', 'shipped', 'ready', 'completed'];
@@ -166,7 +168,13 @@ export function demoShop(state, {path, method, body, actor, member, query}) {
   if (match && method === 'POST') {
     member();
     const row = state.orders.find(o => o.id === match[1]) || reject('订单不存在，请刷新');
-    return act(state, row, actor, body);
+    const previousStatus = row.status, previousSettlement = row.settlement;
+    act(state, row, actor, body);
+    let message;
+    if (row.settlement !== previousSettlement) message = row.settlement === 'refunded' ? '订单已取消，线下退款已登记' : '订单已登记线下结算';
+    else if (row.status !== previousStatus) message = {confirmed:'订单已确认',shipped:'订单已发货，请查看物流信息',ready:'订单已备妥，可以自提了',cancelled:'订单已取消',completed:'订单已确认收货'}[row.status];
+    if (message) notifyMember(state, row.buyerId, 'order', row.id, message);
+    return row;
   }
 }
 export function orderWork(row, manage) {

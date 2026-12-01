@@ -40,9 +40,17 @@ public class BusinessNotifications {
                 Map<String,Object> event=store.get("event",s(r,"eventId"));
                 if(state.equals("cancelled")&&s(event,"status").equals("cancelled"))return; // Event emits the cancellation once.
                 send(e,s(r,"userId"),state.equals("registered")?"活动报名成功":state.equals("checked_in")?"活动签到已记录":"活动报名已取消","signup",id);
+            } else if(state.equals("checked_in")&&changed(e,"hoursFinalized")&&b(r,"hoursFinalized")
+                &&s(store.get("event",s(r,"eventId")),"category").equals("公益志愿")){
+                send(e,s(r,"userId"),"你的志愿服务时长已核定","signup",id);
             }
         } else if(e.kind.equals("order")) {
-            if(!e.before.isEmpty()&&changed(e,"status")) {
+            if(e.before.isEmpty())return;
+            if(changed(e,"settlement")&&s(r,"settlement").equals("refunded")){
+                send(e,s(r,"buyerId"),"订单已取消，线下退款已登记","order",id);
+            } else if(changed(e,"settlement")&&s(r,"settlement").equals("confirmed")){
+                send(e,s(r,"buyerId"),"订单已登记线下结算","order",id);
+            } else if(changed(e,"status")) {
                 Map<String,String> labels=new HashMap<>();labels.put("confirmed","订单已确认");labels.put("shipped","订单已发货，请查看物流信息");
                 labels.put("ready","订单已备妥，可以自提了");labels.put("cancelled","订单已取消");labels.put("completed","订单已确认收货");
                 if(labels.containsKey(state))send(e,s(r,"buyerId"),labels.get(state),"order",id);

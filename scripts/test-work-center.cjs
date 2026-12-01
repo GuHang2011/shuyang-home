@@ -30,4 +30,123 @@ test('required reasons and invalid help edit never send a mutation',async()=>{co
 test('summary requests pause in background and preserve last count on failure',async()=>{let fail=false;const h=harness(p=>p==='/work/summary'&&fail?Promise.reject(Error('offline')):undefined);try{await flush();h.visible.value=false;await vue.nextTick();const count=h.calls.length;await h.timers[0]();assert.equal(h.calls.length,count);h.visible.value=true;await flush();h.document.hidden=true;const hidden=h.calls.length;await h.timers[0]();assert.equal(h.calls.length,hidden);h.document.hidden=false;fail=true;await h.summary.refreshSummary();assert.equal(h.summary.summary.value.unread,2);assert.equal(h.summary.summaryError.value,true);}finally{h.dispose();}});
 test('summary from previous account cannot replace the current badge',async()=>{let slow=false;const d=deferred(),h=harness(p=>p==='/work/summary'&&slow?d.promise:undefined);try{await flush();slow=true;const task=h.summary.refreshSummary();h.user.value=null;d.resolve({unread:99});await task;assert.equal(h.summary.summary.value,null);}finally{h.dispose();}});
 test('help discovery combines normalized query, area and progress without changing source',()=>{const h=harness();try{const source=[{title:'Vue 求助',content:'同行交流',category:'生活互助',district:'苏州吴中',progressState:'open'},{title:'Vue 已办结',content:'同行交流',category:'生活互助',district:'苏州吴中',progressState:'resolved'}];const discovery=h.load('shared/useWorkCenter.ts').useHelpDiscovery(()=>source,()=> '生活互助',()=> ' VUE ');assert.equal(discovery.rows.value.length,1);discovery.progress.value='resolved';discovery.district.value=' 吴中 ';assert.equal(discovery.rows.value[0].progressState,'resolved');discovery.district.value='园区';assert.equal(discovery.rows.value.length,0);assert.equal(source.length,2);}finally{h.dispose();}});
+const notice = {id:'notice-1',kind:'post',targetId:'post-1',read:false};
+function inbox(waitForRead) {
+  let read = false;
+  return harness((p, m) => {
+    if (p === '/work/notices/notice-1/read' && m === 'POST') {
+      return Promise.resolve(waitForRead).then(() => { read = true; });
+    }
+    if (p.startsWith('/work/notices?')) {
+      const items = read && p.includes('unread=true') ? [] : [{...notice, read}];
+      return {...listing, items, total: items.length};
+    }
+  }, 'notices');
+}
+
+test('opening the last unread notice reconciles the unread filter and total', async () => {
+  const h = inbox();
+  try {
+    h.work.selectFilter('unread');
+    await flush();
+    await h.work.open(h.work.rows.value[0]);
+    assert.equal(h.work.selected.value.id, notice.targetId);
+    h.work.clearDetail();
+    assert.equal(h.work.total.value, 0);
+    assert.equal(h.work.rows.value.length, 0);
+    h.work.selectFilter('all');
+    await flush();
+    assert.equal(h.work.rows.value[0].read, true);
+  } finally { h.dispose(); }
+});
+
+test('a read confirmed after returning to the list refreshes the badge and current filter', async () => {
+  const delayedRead = deferred(), h = inbox(delayedRead.promise);
+  try {
+    await flush();
+    const reading = h.work.open(h.work.rows.value[0]);
+    await flush();
+    assert.ok(h.calls.some(c => c.p === '/work/notices/notice-1/read'));
+    h.work.clearDetail();
+    h.work.selectFilter('unread');
+    await flush();
+    delayedRead.resolve();
+    await reading;
+    assert.equal(h.work.target.value, null);
+    assert.equal(h.updates(), 1);
+    assert.equal(h.work.total.value, 0);
+  } finally { h.dispose(); }
+});
+
+test('acknowledging a read for a previous account cannot refresh the new account', async () => {
+  const delayedRead = deferred(), h = inbox(delayedRead.promise);
+  try {
+    await flush();
+    const reading = h.work.open(h.work.rows.value[0]);
+    await flush();
+    h.user.value = {...h.user.value, id:'b'};
+    await flush();
+    const requestCount = h.calls.length;
+    delayedRead.resolve();
+    await reading;
+    assert.equal(h.updates(), 0);
+    assert.equal(h.work.selected.value, null);
+    assert.equal(h.calls.length, requestCount);
+  } finally { h.dispose(); }
+});
+
+test('resubmission is locked until the refreshed task and list are both ready', async () => {
+  const delayedList = deferred();
+  let slow = false;
+  const h = harness(p => slow && p.startsWith('/work/items?') ? delayedList.promise : undefined);
+  try {
+    await flush();
+    await h.work.open(item);
+    h.work.choose(action);
+    slow = true;
+    const submitting = h.work.submit();
+    await flush();
+    assert.equal(h.work.loading.value, true);
+    h.work.choose(action);
+    assert.equal(h.work.pending.value, null);
+    assert.equal(h.work.busy.value, true);
+    await h.work.submit();
+    assert.equal(h.calls.filter(c => c.m === 'POST').length, 1);
+    delayedList.resolve(listing);
+    await submitting;
+    assert.equal(h.work.busy.value, false);
+  } finally { h.dispose(); }
+});
+
+test('disabling an account clears private data and prevents late responses restoring it', async () => {
+  const delayedList = deferred(), delayedSummary = deferred();
+  let slow = false;
+  const h = harness(p => {
+    if (slow && p.startsWith('/work/items?')) return delayedList.promise;
+    if (slow && p === '/work/summary') return delayedSummary.promise;
+  });
+  try {
+    await flush();
+    await h.work.open(item);
+    slow = true;
+    const listingRequest = h.work.load(), summaryRequest = h.summary.refreshSummary();
+    h.user.value.enabled = false;
+    assert.equal(h.work.allowed.value, false);
+    assert.equal(h.work.selected.value, null);
+    assert.equal(h.work.total.value, 0);
+    assert.equal(h.summary.summary.value, null);
+    const requestCount = h.calls.length;
+    delayedList.resolve(listing);
+    delayedSummary.resolve({unread:50});
+    await Promise.all([listingRequest, summaryRequest, h.work.load(), h.work.open(item), h.summary.refreshSummary()]);
+    assert.equal(h.calls.length, requestCount);
+    assert.equal(h.work.rows.value.length, 0);
+    assert.equal(h.summary.summary.value, null);
+    slow = false;
+    h.user.value.enabled = true;
+    await flush();
+    assert.equal(h.work.rows.value.length, 1);
+    assert.equal(h.summary.summary.value.unread, 2);
+  } finally { h.dispose(); }
+});
 (async()=>{let failed=0;for(const {name,fn} of tests)try{await fn();console.log('PASS:',name);}catch(e){failed++;console.error('FAIL:',name,e);}console.log(`${tests.length-failed}/${tests.length} work center scenarios passed`);process.exitCode=failed?1:0;})();

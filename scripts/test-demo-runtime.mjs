@@ -409,6 +409,122 @@ test('a reply appears in the member and assigned board moderator work lists and 
   assert.equal((await call(state, target)).state, '已通过');
 });
 
+test('work inbox follows real signups, event edits, retries and a recipient-specific read snapshot', async () => {
+  const state = createDemoState(), signup = await call(state, '/events/demo-event/signup', 'POST');
+  await call(state, '/events/demo-event/signup', 'POST');
+  const inbox = await call(state, '/work/notices?unread=true');
+  assert.equal(inbox.total, 1);
+  assert.equal(inbox.items[0].targetId, signup.id);
+  assert.equal(inbox.items[0].message, '活动报名成功');
+  assert.equal((await call(state, '/work/summary')).unread, 1);
+  const read = '/work/notices/' + inbox.items[0].id + '/read';
+  await assert.rejects(call(state, read, 'POST', {}, 'demo-admin'));
+  await call(state, '/events/demo-event', 'PUT', {location: '另一集合点'}, 'demo-admin');
+  await call(state, '/events/demo-event', 'PUT', {location: '另一集合点'}, 'demo-admin');
+  await call(state, '/work/notices/read-through', 'POST', {through: inbox.through});
+  const later = await call(state, '/work/notices?unread=true');
+  assert.equal(later.total, 1);
+  assert.equal(later.items[0].message, '你报名活动的时间或集合地点已更新');
+  await call(state, '/work/notices/' + later.items[0].id + '/read', 'POST');
+  await call(state, read, 'POST');
+  await assert.rejects(call(state, '/work/notices/read-through', 'POST', {through: later.through + 1}));
+  await call(state, '/events/demo-event', 'PUT', {status:'cancelled'}, 'demo-admin');
+  await call(state, '/events/demo-event', 'PUT', {status:'cancelled'}, 'demo-admin');
+  assert.deepEqual((await call(state, '/work/notices?unread=true')).items.map(n => n.message), ['你报名的活动已取消']);
+  assert.equal((await call(state, '/work/notices', 'GET', undefined, 'demo-admin')).total, 0);
+  assert.equal((await call(state, '/work/notices?page=6')).page, 1);
+});
+test('work pages sort deterministically, return counts and find overdue moderation', async () => {
+  const state = createDemoState(), admin = 'demo-admin';
+  const old = new Date(Date.now() - 3 * 86400000).toISOString();
+  state.users.find(u => u.id === 'demo-pending').createdAt = old;
+  for (let n = 0; n < 22; n++) state.users.push({...state.users[2], id:'pending-' + n, createdAt:new Date().toISOString()});
+  const path = '/work/items?manage=true&kind=user';
+  const [a,b,late,summary] = await Promise.all([path, path+'&page=2', path+'&filter=overdue', '/work/summary'].map(url => call(state,url,'GET',undefined,admin)));
+  assert.equal(summary.canManage, true);
+  assert.deepEqual([a.items.length,b.items.length,b.page,b.pages,b.total,b.counts.action],[20,3,2,2,23,23]);
+  assert.equal(new Set([...a.items,...b.items].map(x => x.id)).size, 23);
+  assert.deepEqual(late.items.map(i => i.id), ['demo-pending']);
+  assert.equal(a.items[0].id, 'demo-pending');
+  await assert.rejects(call(state,path+'&page=0','GET',undefined,admin));
+});
+test('signup work shows the meeting, check-in destination and pending volunteer hours, and tolerates a removed event', async () => {
+  const state = createDemoState(), signup = await call(state, '/events/demo-volunteer/signup', 'POST');
+  const target = '/work/target?kind=signup&id=' + signup.id;
+  const event = state.events.find(e => e.id === signup.eventId);
+  const detail = await call(state, target);
+  assert.equal(detail.event.id, event.id);
+  assert.equal(detail.navigate, 'checkin');
+  assert.equal(detail.fields.find(f => f.label === '集合地点').value, event.location);
+  assert.equal(detail.fields.find(f => f.label === '开始时间（北京时间）').value, event.startsAt);
+  Object.assign(signup, {status:'checked_in', checkinMethod:'location', hoursFinalized:false});
+  assert.deepEqual((await call(state,target)).fields.find(f => f.label === '志愿时长'), {label:'志愿时长',value:'待核定'});
+  Object.assign(signup, {hours:2, hoursFinalized:true});
+  assert.equal((await call(state,target)).fields.find(f => f.label === '已核定志愿时长').value, '2');
+  state.events = state.events.filter(e => e.id !== event.id);
+  assert.equal((await call(state,target)).title,'关联活动已不可用');
+  assert.equal((await call(state,target)).navigate,undefined);
+  assert.equal((await call(state,'/work/items?kind=signup')).items[0].section,'done');
+  await call(state,'/work/summary');
+});
+test('a handled request stays readable to the reviewer and the applicant can open the result notice', async () => {
+  const state = createDemoState(), actor = 'demo-pending';
+  const path = '/work/target?kind=user&id=' + actor;
+  assert.equal((await call(state,path,'GET',undefined,actor)).section, 'waiting');
+  await call(state, '/admin/members/'+actor+'/review','POST',{status:'approved'},'demo-admin');
+  await call(state, '/admin/members/'+actor+'/review','POST',{status:'approved'},'demo-admin');
+  const notice = (await call(state,'/work/notices','GET',undefined,actor)).items[0];
+  assert.equal(notice.targetId, actor);
+  assert.equal((await call(state,path,'GET',undefined,actor)).navigate,'profile');
+  assert.equal((await call(state,path+'&manage=true','GET',undefined,'demo-admin')).actions.length, 0);
+  await assert.rejects(call(state,path,'GET',undefined,'demo-member'));
+});
+test('check-in entry loads its setting and finalizing volunteer hours notifies the member once', async () => {
+  const state = createDemoState(), event = state.events.find(e => e.id === 'demo-volunteer');
+  const signup = await call(state, '/events/'+event.id+'/signup', 'POST');
+  const config = await call(state, '/events/'+event.id+'/checkin-config');
+  assert.equal(config.enabled,false);
+  assert.equal(config.eventTitle,event.title);
+  event.startsAt = new Date(Date.now() - 3*3600000).toISOString();
+  event.endsAt = new Date().toISOString();
+  Object.assign(signup,{status:'checked_in',checkinMethod:'location',hoursFinalized:false,hours:0});
+  const record = hours => call(state,'/events/'+event.id+'/check-in','POST',{userId:'demo-member',hours},'demo-admin');
+  await record(2);
+  await record(2);
+  await assert.rejects(record(1));
+  const inbox = await call(state,'/work/notices');
+  assert.deepEqual(inbox.items.map(n => n.message),['你的志愿服务时长已核定','活动报名成功']);
+});
+test('work history keeps a personal reply without exposing a hidden, blocked, deleted or missing original thread', async () => {
+  const state = createDemoState(), topicId = 'demo-rail-rules';
+  const topic = state.topics.find(t => t.id === topicId);
+  const reply = await call(state, '/forum/topics/'+topicId+'/replies','POST',{content:'我想了解这个问题'});
+  const path = '/work/target?kind=forum_reply&id='+reply.id;
+  for (const change of [
+    () => { topic.status = 'hidden'; },
+    () => { topic.status = 'approved'; state.memberBlocks.push({active:true,ownerId:'demo-member',targetId:topic.authorId}); },
+    () => { state.memberBlocks=[];topic.status='deleted'; },
+    () => { state.topics=state.topics.filter(t => t!==topic); }
+  ]) {
+    change();
+    const detail = await call(state,path);
+    assert.equal((await call(state,'/work/items?kind=forum_reply')).items[0].title,'回帖：原主题暂不可用');
+    assert.equal(detail.title,'回帖：原主题暂不可用');
+    assert.equal(detail.navigate,undefined);
+    assert.equal(detail.topicId,undefined);
+    assert.ok(detail.fields.some(f => f.value === reply.content));
+  }
+});
+test('buyer receives one notice per offline confirmation, settlement and refund', async () => {
+  const state = createDemoState(), order = await call(state, '/orders', 'POST', checkout());
+  for (const action of [{action:'confirm'},{action:'settle',verified:true,note:'已核实线下结算'},{action:'refund',note:'已核实线下退款'}]) {
+    await orderAction(state,order,action);await orderAction(state,order,action);
+  }
+  const inbox = await call(state, '/work/notices');
+  assert.deepEqual(inbox.items.map(n => n.message),['订单已取消，线下退款已登记','订单已登记线下结算','订单已确认']);
+  assert.ok(inbox.items.every(n => n.kind==='order' && n.targetId===order.id));
+});
+
 test('address notes remain private and withdrawing visibility hides contact data', async () => {
   const state = createDemoState();
   await call(state, '/address-book/demo-admin', 'PUT', { group: '乡友', note: '只给自己看的备注', favorite: true });

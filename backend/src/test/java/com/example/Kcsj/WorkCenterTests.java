@@ -147,4 +147,93 @@ class WorkCenterTests {
         store.save("forum_restriction",map("id","restriction","userId",s(a,"id"),"board","乡情闲聊","action","kick","active",true));
         call("GET","/work/target?kind=forum_reply&id=reply-context",s(a,"token"),null,404);
     }
+
+    @Test void contactWorkDetailsRespectCurrentSharingEligibility() throws Exception {
+        Map<String,Object> requester=account(true),receiver=account(true);
+        Map<String,Object> exchange=data(call("POST","/contact-exchanges",s(requester,"token"),
+            map("recipientId",receiver.get("id"),"message","想联系你交流公益活动","contact","申请人联系方式"),200));
+        String id=s(exchange,"id");
+        String blockUrl="/members/"+s(requester,"id")+"/block";
+        call("POST",blockUrl,s(receiver,"token"),map("active",true),200);
+        String actions=json.writeValueAsString(target(receiver,"contact_exchange",id).get("actions"));
+        assertFalse(actions.contains("接受申请"));
+        assertTrue(actions.contains("拒绝申请"));
+        call("POST",blockUrl,s(receiver,"token"),map("active",false),200);
+        call("POST","/contact-exchanges/"+id+"/action",s(receiver,"token"),map("action","accept","contact","接收人联系方式"),200);
+        assertTrue(json.writeValueAsString(target(requester,"contact_exchange",id)).contains("接收人联系方式"));
+        call("POST",blockUrl,s(receiver,"token"),map("active",true),200);
+        assertFalse(json.writeValueAsString(target(requester,"contact_exchange",id)).contains("接收人联系方式"));
+        assertFalse(json.writeValueAsString(target(receiver,"contact_exchange",id)).contains("申请人联系方式"));
+        call("POST",blockUrl,s(receiver,"token"),map("active",false),200);
+        call("POST","/admin/members/"+s(receiver,"id")+"/access",admin,map("role","member","enabled",false),200);
+        String detail=json.writeValueAsString(target(requester,"contact_exchange",id));
+        assertFalse(detail.contains("接收人联系方式"));
+        assertTrue(detail.contains("撤销联系方式展示"));
+    }
+
+    @Test void forumWorkHistoryOnlyLinksToTopicsTheReaderCanOpen() throws Exception {
+        Map<String,Object> author=account(true),reader=account(true);
+        Map<String,Object> topic=map("id","work-forum-parent","authorId",author.get("id"),"category","乡情闲聊",
+            "title","本次核验的原主题标题","status","approved","createdAt",now());
+        store.save("forum_topic",topic);
+        String reply=s(data(call("POST","/forum/topics/work-forum-parent/replies",s(reader,"token"),map("content","我参与过这次讨论"),200)),"id");
+        assertEquals("forum",target(reader,"forum_reply",reply).get("navigate"));
+        call("POST","/forum/topics/work-forum-parent/review",admin,map("status","hidden","note","暂时隐藏"),200);
+        Map<String,Object> detail=target(reader,"forum_reply",reply);
+        assertFalse(json.writeValueAsString(detail).contains(s(topic,"title")));
+        assertFalse(detail.containsKey("navigate"));
+        assertFalse(detail.containsKey("topicId"));
+        assertTrue(json.writeValueAsString(detail.get("fields")).contains("我参与过这次讨论"));
+        assertFalse(json.writeValueAsString(call("GET","/work/items?kind=forum_reply",s(reader,"token"),null,200)).contains(s(topic,"title")));
+        assertEquals("forum",target(author,"forum_topic",s(topic,"id")).get("navigate"));
+        call("POST","/forum/topics/work-forum-parent/review",admin,map("status","approved"),200);
+        call("POST","/members/"+s(author,"id")+"/block",s(reader,"token"),map("active",true),200);
+        assertFalse(target(reader,"forum_reply",reply).containsKey("navigate"));
+        call("POST","/forum/topics/work-forum-parent/delete",admin,map("note","删除该主题"),200);
+        assertFalse(target(author,"forum_topic",s(topic,"id")).containsKey("navigate"));
+    }
+
+    @Test void recordingOfflineSettlementAndRefundNotifiesBuyerOncePerDecision() throws Exception {
+        Map<String,Object> buyer=account(true);
+        store.save("product",map("id","work-product","stock",2));
+        store.save("order",map("id","work-order","buyerId",buyer.get("id"),"productId","work-product",
+            "status","confirmed","settlement","unconfirmed","quantity",1,"createdAt",now()));
+        clearNotices();
+        for(int retry=0;retry<2;retry++)
+            call("POST","/orders/work-order/action",admin,map("action","settle","verified",true,"note","已核对线下结算"),200);
+        List<Map<String,Object>> settled=rows(inbox(buyer));
+        assertEquals(1,settled.size());
+        assertTrue(s(settled.getFirst(),"message").contains("结算"));
+        assertEquals("work-order",settled.getFirst().get("targetId"));
+        for(int retry=0;retry<2;retry++)
+            call("POST","/orders/work-order/action",admin,map("action","refund","note","已核对线下退款"),200);
+        List<Map<String,Object>> refunded=rows(inbox(buyer));
+        assertEquals(2,refunded.size());
+        assertTrue(s(refunded.getFirst(),"message").contains("退款"));
+    }
+
+    @Test void locationCheckinShowsPendingHoursUntilStaffFinalizesAndNotifiesOnce() throws Exception {
+        Map<String,Object> member=account(true),event=event();
+        String eventId=s(event,"id"),url="/events/"+eventId,token=s(member,"token");
+        String signup=s(data(call("POST",url+"/signup",token,null,200)),"id");
+        Instant start=Instant.now().minusSeconds(60),end=start.plusSeconds(7200);
+        event.putAll(map("startsAt",start.toString(),"endsAt",end.toString()));
+        store.save("event",event);
+        call("PUT",url+"/checkin-config",admin,map("enabled",true,"latitude",34.1,"longitude",118.8,
+            "radius",200,"opensAt",start.toString(),"closesAt",end.toString()),200);
+        clearNotices();
+        call("POST",url+"/self-check-in",token,map("latitude",34.1,"longitude",118.8,"accuracy",10),200);
+        String before=json.writeValueAsString(target(member,"signup",signup).get("fields"));
+        assertFalse(before.contains("已核定志愿时长"));
+        assertTrue(before.contains("待核定"));
+        for(int retry=0;retry<2;retry++)
+            call("POST",url+"/check-in",admin,map("userId",member.get("id"),"hours",1.5),200);
+        List<Map<String,Object>> notices=rows(inbox(member));
+        assertEquals(2,notices.size());
+        assertTrue(s(notices.getFirst(),"message").contains("时长"));
+        assertEquals(signup,notices.getFirst().get("targetId"));
+        String after=json.writeValueAsString(target(member,"signup",signup).get("fields"));
+        assertTrue(after.contains("已核定志愿时长"));
+        assertTrue(after.contains("1.5"));
+    }
 }

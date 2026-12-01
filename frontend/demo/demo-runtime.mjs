@@ -1,6 +1,7 @@
 // Browser-only sample data. This module is never loaded by the production build.
 import { demoShop, upgradeShopOrders, orderWork, orderWorkActions } from './demo-shop.mjs';
 import { demoExtensions } from './demo-extensions.mjs';
+import { notifyMember, memberNotices, inboxRequest, workPage, signupDetail } from './demo-work.mjs';
 export const demoSchema = 1;
 const now = () => new Date().toISOString();
 const date = days => new Date(Date.now() + days * 86400000).toISOString();
@@ -102,6 +103,7 @@ export async function demoRequest(state, request) {
   const token = (request.headers.get('Authorization') || '').replace(/^Bearer /, ''), actor = state.users.find(row => row.id === token);
   const member = () => actor?.enabled && actor.status === 'approved' ? actor : fail('请在顶部选择演示会员或管理员');
   const admin = () => actor?.role === 'superadmin' ? actor : fail('请切换到演示管理员体验此操作');
+  const staff = () => { member();if (!['superadmin','admin','organizer'].includes(actor.role)) fail('请切换到演示管理员体验此操作'); };
   const mine = rows => rows.filter(row => row.userId === actor?.id || row.authorId === actor?.id || row.buyerId === actor?.id);
   const eventView = row => ({ ...row, registered: state.signups.filter(s => s.eventId === row.id && s.status !== 'cancelled').length, mySignup: state.signups.find(s => s.eventId === row.id && s.userId === actor?.id && s.status !== 'cancelled') || null });
   const photoRefs = ids => (ids || []).map(key => mediaView(state.media[key])).filter(Boolean);
@@ -135,38 +137,53 @@ export async function demoRequest(state, request) {
     if (row.parentId) { const parent = state.replies.find(r => r.id === row.parentId && r.topicId === topic.id && r.status === 'approved' && !hiddenAuthor(r.authorId));result.quoted = parent ? Object.fromEntries(['floor','content','authorName','audio','photos'].filter(key => key in parent).map(key => [key,parent[key]])) : { unavailable:true }; }
     return result;
   };
-  const workItems = manage => {
-    const rows = [], add = (row, kind, kindLabel, title, stateLabel, section) => rows.push({ id: row.id, kind, kindLabel, title, state: stateLabel, section, createdAt: row.createdAt, updatedAt: row.createdAt, waitingSince: row.createdAt });
-    if (manage && !demoForumBoards.some(moderates)) fail('你没有管理待办权限');
-    if (manage && actor.role === 'superadmin') {
-      state.users.filter(u => u.status === 'pending').forEach(u => add(u, 'user', '入会申请', u.name + '的入会申请', '待审核', 'action'));
-    }
+  const canManageWork = () => demoForumBoards.some(moderates);
+  const canOpenWorkTopic = topic => topic && topic.status !== 'deleted' && canRead(topic.category) && !hiddenAuthor(topic.authorId) && forumVisible(topic);
+  const workItems = (manage, includeHandled = false) => {
+    if (!actor?.enabled || actor.mustChangePassword) fail('请先登录可用的演示账号');
+    const rows = [], add = (row, kind, kindLabel, title, stateLabel, section, deadline = '') => rows.push({ id: row.id, kind, kindLabel, title, state: stateLabel, section, deadline, createdAt: row.createdAt || '', updatedAt: row.updatedAt || row.createdAt || '', waitingSince: row.createdAt || '' });
+    if (manage && !canManageWork()) fail('你没有管理待办权限');
     const forumStates = {pending:'待审核', approved:'已通过', rejected:'已退回', hidden:'已下架', deleted:'已删除'};
+    const staff = ['superadmin','admin','organizer'].includes(actor.role);
+    for (const row of state.users) {
+      if (manage ? !staff || !includeHandled && row.status !== 'pending' : row.id !== actor.id) continue;
+      const section = manage || row.status === 'rejected' ? 'action' : row.status === 'pending' ? 'waiting' : 'done';
+      add(row, 'user', '入会申请', manage ? row.name + '的入会申请' : '我的入会申请', forumStates[row.status], section);
+    }
+    if (actor.status !== 'approved') return rows;
+    for (const row of state.posts) {
+      if (manage ? !staff || !includeHandled && row.status !== 'pending' : row.authorId !== actor.id) continue;
+      const progress = {open:'还需要帮助', helping:'处理中', resolved:'已解决', expired:'已过期', closed:'已关闭'}[row.progressState];
+      const section = manage || row.status === 'rejected' ? 'action' : row.status === 'pending' ? 'waiting'
+        : row.status === 'approved' && ['open','helping'].includes(row.progressState) ? 'action' : 'done';
+      add(row, 'post', '互助信息', row.title, row.status === 'approved' ? progress : forumStates[row.status] || '已关闭', section, row.expiresAt);
+    }
     function addForumItem(row, topic, kind) {
-      if (!topic) return;
       if (manage) {
-        if (row.status !== 'pending' || !moderates(topic.category)) return;
-      } else if (row.authorId !== actor?.id || !canRead(topic.category)) return;
+        if (!topic || !moderates(topic.category) || !includeHandled && row.status !== 'pending') return;
+      } else if (row.authorId !== actor.id || topic && !canRead(topic.category)) return;
       const isReply = kind === 'forum_reply';
       const section = manage ? 'action' : row.status === 'pending' ? 'waiting' : 'done';
-      add(row, kind, isReply ? '论坛回帖' : '论坛主题', isReply ? '回帖：' + topic.title : topic.title, forumStates[row.status], section);
+      const title = isReply ? '回帖：' + (manage || canOpenWorkTopic(topic) ? topic.title : '原主题暂不可用') : topic.title;
+      add(row, kind, isReply ? '论坛回帖' : '论坛主题', title, forumStates[row.status], section);
     }
     const topics = new Map(state.topics.map(t => [t.id, t]));
     for (const topic of state.topics) addForumItem(topic, topic, 'forum_topic');
     for (const reply of state.replies) addForumItem(reply, topics.get(reply.topicId), 'forum_reply');
     const orders = manage ? (['admin', 'superadmin'].includes(actor.role) ? state.orders : []) : mine(state.orders);
     for (const row of orders) {
-      const work = orderWork(row, manage);
+      const work = orderWork(row, manage) || (includeHandled && orderWork(row, false));
       if (work) add(row, 'order', '特产订单', row.title || row.productTitle, work.state, work.section);
     }
     if (!manage) for (const signup of mine(state.signups)) {
-      const event = pick(state.events, signup.eventId);
+      const event = state.events.find(event => event.id === signup.eventId);
+      if (!event) { add(signup, 'signup', '活动报名', '关联活动已不可用', '已失效', 'done');continue; }
       const ended = Date.parse(event.endsAt) <= Date.now();
       let label = '已报名';
       if (signup.status === 'checked_in') label = '已签到';
       else if (signup.status === 'cancelled' || event.status === 'cancelled') label = '已取消';
       else if (ended) label = '活动已结束';
-      add(signup, 'signup', '活动报名', event.title, label, label === '已报名' ? 'upcoming' : 'done');
+      add(signup, 'signup', '活动报名', event.title, label, label === '已报名' ? 'upcoming' : 'done', event.startsAt);
     }
     return rows;
   };
@@ -220,7 +237,17 @@ export async function demoRequest(state, request) {
   if (path === '/admin/members') { admin();return state.users; }
   if (path === '/admin/audit') { admin();return state.audit; }
   let match;
-  if ((match = path.match(/^\/admin\/members\/([^/]+)\/review$/)) && !read) { admin();const row = pick(state.users, match[1]);row.status = body.status;row.note = body.note || '';return row; }
+  if ((match = path.match(/^\/admin\/members\/([^/]+)\/review$/)) && method === 'POST') {
+    staff();const row = pick(state.users, match[1]);
+    if (!['approved','rejected'].includes(body.status)) fail('请选择有效的审核状态');
+    if (row.status !== body.status) {
+      if (row.status !== 'pending') fail('申请已处理，请刷新后重试');
+      row.reviewNote = forumText(body, 'note', body.status === 'rejected' ? 2 : 0, 300);
+      row.note = row.reviewNote;row.status = body.status;row.updatedAt = now();
+      notifyMember(state,row.id,'user',row.id,row.status === 'approved' ? '你的入会申请已通过' : '你的入会申请已退回，请查看原因');
+    }
+    return row;
+  }
   if (path === '/events' && read) return state.events.filter(e => e.status !== 'draft' || actor?.role === 'superadmin').map(eventView);
   if ((path === '/events' || /^\/events\/[^/]+$/.test(path)) && !read) {
     admin();
@@ -232,9 +259,14 @@ export async function demoRequest(state, request) {
       fail('已有报名的活动不能修改时间、类型或转为草稿');
     }
     if (body.status === 'cancelled' && active.some(s => s.status === 'checked_in')) fail('已有签到记录的活动不能取消');
+    const cancelled = body.status === 'cancelled' && row.status !== 'cancelled';
+    const moved = ['startsAt','endsAt'].some(key => key in body && Date.parse(body[key]) !== Date.parse(row[key])) || 'location' in body && body.location !== row.location;
     Object.assign(row, body, { id: row.id });
     if (create) state.events.push(row);
-    if (row.status === 'cancelled') for (const signup of active) signup.status = 'cancelled';
+    for (const signup of active) {
+      if (cancelled) signup.status = 'cancelled';
+      if (cancelled || moved) notifyMember(state, signup.userId, 'signup', signup.id, cancelled ? '你报名的活动已取消' : '你报名活动的时间或集合地点已更新');
+    }
     return eventView(row);
   }
   if ((match = path.match(/^\/events\/([^/]+)$/)) && read) {
@@ -260,6 +292,7 @@ export async function demoRequest(state, request) {
       if (existing.status === 'cancelled') return existing;
       if (started || existing.status === 'checked_in') fail('已签到或已开始的活动无法取消报名，请联系组织者');
       existing.status = 'cancelled';
+      notifyMember(state, actor.id, 'signup', existing.id, '活动报名已取消');
       return existing;
     }
     if (existing && existing.status !== 'cancelled') return existing;
@@ -268,12 +301,48 @@ export async function demoRequest(state, request) {
     const row = { id: existing?.id || id('signup'), eventId: event.id, userId: actor.id, status: 'registered', hours: 0, createdAt: now() };
     if (existing) state.signups[state.signups.indexOf(existing)] = row;
     else state.signups.push(row);
+    notifyMember(state, actor.id, 'signup', row.id, '活动报名成功');
     return row;
   }
-  if (path === '/my/signups') return mine(state.signups).map(row => ({ ...row, event: eventView(pick(state.events, row.eventId)) }));
+  if ((match = path.match(/^\/events\/([^/]+)\/checkin-config$/)) && read) {
+    member();const event = pick(state.events, match[1]);
+    if (event.status === 'draft') staff();
+    return {id:event.id, enabled:false, eventTitle:event.title};
+  }
+  if ((match = path.match(/^\/events\/([^/]+)\/check-in$/)) && method === 'POST') {
+    staff();const event = pick(state.events, match[1]);
+    if (event.status !== 'published' || Date.parse(event.startsAt) > Date.now()) fail('活动开始后才能签到');
+    const row = state.signups.find(s => s.eventId === event.id && s.userId === body.userId);
+    if (!row || row.status === 'cancelled') fail('未找到有效的活动报名');
+    const hours = body.hours, max = Math.min(24, (Date.parse(event.endsAt) - Date.parse(event.startsAt)) / 3600000);
+    if (!Number.isFinite(hours) || hours < 0 || hours > max || !Number.isInteger(hours * 4) || event.category !== '公益志愿' && hours !== 0) fail('请输入有效服务时长');
+    const checked = row.status === 'checked_in';
+    if (checked && (row.checkinMethod !== 'location' || row.hoursFinalized)) {
+      if (row.hours !== hours) fail('该签到已核定，不能重复变更时长');
+      return row;
+    }
+    Object.assign(row, {status:'checked_in', hours, hoursFinalized:true, checkedAt:row.checkedAt || now(), checkedBy:actor.id, updatedAt:now()});
+    if (!checked) notifyMember(state,row.userId,'signup',row.id,'活动签到已记录');
+    else if (event.category === '公益志愿') notifyMember(state,row.userId,'signup',row.id,'你的志愿服务时长已核定');
+    return row;
+  }
+  if (path === '/my/signups') return mine(state.signups).map(row => {
+    const event = state.events.find(e => e.id === row.eventId);
+    return {...row, event:event ? eventView(event) : {id:row.eventId,title:'关联活动已不可用',status:'cancelled'}};
+  });
   if (['/posts', '/my/posts', '/admin/posts'].includes(path) && read) return path === '/my/posts' ? mine(state.posts) : path === '/admin/posts' ? (admin(), state.posts) : state.posts.filter(p => p.status === 'approved');
   if (path === '/posts' && !read) { const row = { ...body, ...author(), id: id('post'), status: 'pending', progressState: 'open', revision: 1 };state.posts.unshift(row);return row; }
-  if ((match = path.match(/^\/posts\/([^/]+)\/(review|close)$/)) && !read) { const row = pick(state.posts, match[1]);if (match[2] === 'review') admin();else if (row.authorId !== member().id) admin();row.status = match[2] === 'close' ? 'closed' : body.status;return row; }
+  if ((match = path.match(/^\/posts\/([^/]+)\/(review|close)$/)) && method === 'POST') {
+    const row = pick(state.posts, match[1]);if (match[2] === 'review') staff();else if (row.authorId !== member().id) staff();
+    const next = match[2] === 'close' ? 'closed' : body.status;
+    if (!['approved','rejected','closed'].includes(next)) fail('请选择有效的处理状态');
+    if (next !== row.status) {
+      row.reviewNote = forumText(body,'note',next === 'rejected' ? 2 : 0,300);
+      row.status = next;row.updatedAt = now();
+      notifyMember(state,row.authorId,'post',row.id,'你发布的内容处理结果已更新');
+    }
+    return row;
+  }
   if (path === '/notices' && read) return state.notices;
   if ((path === '/notices' || /^\/notices\/[^/]+$/.test(path)) && !read) { admin();const row = { ...body, id: path.split('/')[2] || id('notice'), createdAt: now() };state.notices = [row, ...state.notices.filter(n => n.id !== row.id)];return row; }
   if (path === '/forum/topics' && read) return state.topics.filter(t => t.status === 'approved' && canRead(t.category) && !hiddenAuthor(t.authorId)).map(t => topicView(t));
@@ -304,6 +373,7 @@ export async function demoRequest(state, request) {
   if ((match = path.match(/^\/forum\/(topics|replies)\/([^/]+)\/(review|delete|lock|promotion)$/)) && !read) {
     member();const row=pick(match[1] === 'topics' ? state.topics : state.replies,match[2]),topic=match[1] === 'topics' ? row : pick(state.topics,row.topicId),action=match[3];
     if (!['delete','lock'].includes(action) || row.authorId !== actor.id) requireModerator(topic.category);
+    const previous = row.status;
     const result = () => match[1] === 'topics' ? topicView(row) : replyView(row,topic);
     const clearTopicPromotion = () => {
       row.pinned=false;row.hot=false;row.pinnedAt='';row.promotionRevision=(row.promotionRevision || 0)+1;
@@ -333,6 +403,10 @@ export async function demoRequest(state, request) {
       if (!(row.status === 'pending' && ['approved','rejected'].includes(body.status) || row.status === 'approved' && body.status === 'hidden' || row.status === 'hidden' && body.status === 'approved')) fail('内容已被处理，请刷新列表');
       row.reviewNote=note;row.status=body.status;row.reviewedBy=actor.id;
       if(match[1] === 'topics' && body.status === 'hidden') clearTopicPromotion();
+    }
+    if (previous !== row.status) {
+      row.updatedAt = now();
+      notifyMember(state,row.authorId,match[1] === 'topics' ? 'forum_topic' : 'forum_reply',row.id,'你发布的内容处理结果已更新');
     }
     return result();
   }
@@ -383,28 +457,48 @@ export async function demoRequest(state, request) {
   if (path === '/admin/broadcasts' && read) { admin();return state.broadcasts.map(broadcastView); }
   if ((path === '/admin/broadcasts' || /^\/admin\/broadcasts\/[^/]+$/.test(path)) && !read) { admin();const row = { ...body, id: path.split('/')[3] || id('broadcast'), revision: (body.revision || 0) + 1, startsAt: body.startsAt || now(), createdAt: now(), audio: mediaView(state.media[body.audioId]) };state.broadcasts = [row, ...state.broadcasts.filter(b => b.id !== row.id)];return broadcastView(row); }
   if ((match = path.match(/^\/admin\/broadcasts\/([^/]+)\/withdraw$/)) && !read) { admin();const row = pick(state.broadcasts, match[1]);row.status = 'withdrawn';return row; }
-  if (path === '/work/summary') { const own = workItems(false);return { action: own.filter(i => i.section === 'action').length, waiting: own.filter(i => i.section === 'waiting').length, upcoming: own.filter(i => i.section === 'upcoming').length, done: own.filter(i => i.section === 'done').length, unread: 0, pending: demoForumBoards.some(moderates) ? workItems(true).length : 0 }; }
-  if (path === '/work/items') { member();const rows = workItems(url.searchParams.get('manage') === 'true'), kind = url.searchParams.get('kind'), filter = url.searchParams.get('filter');const items = rows.filter(r => (!kind || kind === 'all' || r.kind === kind) && (!filter || filter === 'all' || r.section === filter));return { items, total: items.length, page: 1, pages: 1, counts: {}, through: 0 }; }
-  if (path === '/work/target') {
-    member();const manage = url.searchParams.get('manage') === 'true', kind = url.searchParams.get('kind'), key = url.searchParams.get('id'), item = workItems(manage).find(r => r.id === key && r.kind === kind);
+  if (path === '/work/summary' && read) {
+    const own = workItems(false), canManage = canManageWork();
+    return {...workPage(own, false, url.searchParams).counts, unread:memberNotices(state, actor).filter(n => !n.read).length, canManage, pending:canManage ? workItems(true).length : 0};
+  }
+  if (path === '/work/items' && read) {
+    const manage = url.searchParams.get('manage') === 'true';
+    return workPage(workItems(manage), manage, url.searchParams);
+  }
+  if (path === '/work/target' && read) {
+    const manage = url.searchParams.get('manage') === 'true', kind = url.searchParams.get('kind'), key = url.searchParams.get('id'), item = workItems(manage, true).find(r => r.id === key && r.kind === kind);
     if (!item) fail('该演示事项已处理，请刷新列表');
-    const actions = [];
-    if (manage && kind === 'user') actions.push({ label: '通过入会申请', url: '/admin/members/' + key + '/review', body: { status: 'approved' } });
+    const actions = [], fields = [{label:'当前状态', value:item.state}];
+    if (kind === 'user' || kind === 'post') {
+      const row = pick(kind === 'user' ? state.users : state.posts, key);
+      if (manage && row.status === 'pending') {
+        const endpoint = (kind === 'user' ? '/admin/members/' : '/posts/') + key + '/review';
+        actions.push({label:'审核通过',url:endpoint,body:{status:'approved'},field:'note',hint:'审核说明（选填）',min:0,max:300},
+          {label:'退回补充',url:endpoint,body:{status:'rejected'},field:'note',hint:'退回原因（至少2字）',min:2,max:300});
+      }
+      const details = kind === 'user' ? [['name','姓名'],['hometown','家乡'],['district','现居地'],['industry','行业'],['bio','介绍'],['reviewNote','审核说明']] : [['content','内容'],['district','片区'],['reviewNote','审核说明']];
+      for (const [name,label] of details) if (row[name]) fields.push({label,value:row[name]});
+      return {...item, manage, fields, actions, ...(kind === 'user' && !manage ? {navigate:'profile'} : {})};
+    }
     if (kind === 'forum_reply' || kind === 'forum_topic') {
       const isReply = kind === 'forum_reply', row = pick(isReply ? state.replies : state.topics, key);
-      const fields = [{label:'当前状态', value:item.state}];
       if (row.content && row.status !== 'deleted') fields.push({label:'内容', value:row.content});
       if (row.reviewNote) fields.push({label:'审核说明', value:row.reviewNote});
-      return {...item, fields, actions, navigate:'forum', ...(isReply ? {topicId:row.topicId} : {})};
+      const topic = isReply ? state.topics.find(t => t.id === row.topicId) : row;
+      const link = manage || canOpenWorkTopic(topic) ? {navigate:'forum', ...(isReply ? {topicId:row.topicId} : {})} : {};
+      return {...item, manage, fields, actions, ...link};
     }
     if (kind === 'order') actions.push(...orderWorkActions(pick(state.orders, key), manage));
-    if (!manage && kind === 'signup' && item.section === 'upcoming') {
-      const event = pick(state.events, pick(state.signups, key).eventId);
-      if (event.status === 'published' && Date.parse(event.startsAt) > Date.now()) actions.push({ label: '取消报名', url: '/events/' + event.id + '/cancel-signup', body: {} });
+    if (kind === 'signup') {
+      const signup = pick(state.signups, key);
+      return signupDetail({...item, manage}, signup, state.events.find(e => e.id === signup.eventId));
     }
-    return { ...item, fields: [{ label: '当前状态', value: item.state }, { label: '演示说明', value: '此记录仅保存在当前浏览器。' }], actions };
+    return { ...item, manage, fields, actions };
   }
-  if (path === '/work/notices') return { items: [], total: 0, page: 1, pages: 1, counts: {}, through: 0 };
+  if (path === '/work/notices' || path.startsWith('/work/notices/')) {
+    if (!actor?.enabled || actor.mustChangePassword) fail('请先登录可用的演示账号');
+    return inboxRequest(memberNotices(state, actor), path, method, url.searchParams, body);
+  }
   if (path === '/admin/resources') return { resources: [], exchanges: [] };
   if (path === '/data-files/options') { admin();return { kinds: [], events: [] }; }
   if (read && ['/ads', '/my/ads', '/admin/ads', '/polls', '/resources', '/my/resources', '/my/exchanges', '/my/blocks', '/forum/restrictions', '/crowdfunding', '/my/crowdfunding', '/admin/crowdfunding', '/my/pledges', '/my/contact-exchanges', '/my/event-proposals', '/admin/event-proposals'].includes(path)) return [];

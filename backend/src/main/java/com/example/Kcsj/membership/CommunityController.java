@@ -106,7 +106,7 @@ public class CommunityController {
     @GetMapping("/forum/topics/{id}") public Map<String,Object> topic(@PathVariable String id,HttpServletRequest req) {
         Map<String,Object> actor=auth.optional(req),topic=store.get("forum_topic",id);
         policy.participating(actor,s(topic,"category"),false);
-        if(s(topic,"status").equals("deleted")||policy.hiddenAuthor(actor,s(topic,"authorId"))||!visible(topic,actor))throw new ApiException(404,"话题不存在或尚未公开");
+        if(!policy.topicVisibleOnBoard(topic,actor))throw new ApiException(404,"话题不存在或尚未公开");
         List<Map<String,Object>> history=numberedReplies(id,false);
         Map<String,Map<String,Object>> byId=history.stream().collect(Collectors.toMap(r->s(r,"id"),r->r));
         List<Map<String,Object>> replies=history.stream().filter(x->(visible(x,actor)||policy.moderates(actor,s(topic,"category")))&&!policy.hiddenAuthor(actor,s(x,"authorId")))

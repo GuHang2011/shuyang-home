@@ -47,8 +47,28 @@ export function entryActions(row:Row,user:Row|null): { id:string;label:string }[
   if(row.type==='help'&&['working','confirming'].includes(row.status)){if(owner)out.push({id:'release',label:'同意负责人退出'});if(admin)out.push({id:'coordinate',label:'协调释放负责人'});}
   return out;
 }
+function foldCalendarLine(line: string): string {
+  // RFC 5545 counts UTF-8 octets, including the space that starts a continuation.
+  let folded = '';
+  let bytes = 0;
+  for (const character of line) {
+    const point = character.codePointAt(0)!;
+    const width = point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+    if (bytes + width > 75) {
+      folded += '\r\n ';
+      bytes = 1;
+    }
+    folded += character;
+    bytes += width;
+  }
+  return folded;
+}
+
 export function calendarFile(event:Row): string {
-  const esc=(value:unknown)=>String(value||'').replace(/\\/g,'\\\\').replace(/\r?\n/g,'\\n').replace(/,/g,'\\,').replace(/;/g,'\\;');
+  if (event.status && event.status !== 'published') throw new Error('活动已取消或撤下，请查看最新安排');
+  const startsAt = Date.parse(event.startsAt), endsAt = Date.parse(event.endsAt);
+  if (!Number.isFinite(startsAt) || !Number.isFinite(endsAt) || endsAt <= startsAt) throw new Error('活动时间无效，请刷新后重试');
+  const esc=(value:unknown)=>String(value||'').replace(/\\/g,'\\\\').replace(/\r\n|\r|\n/g,'\\n').replace(/,/g,'\\,').replace(/;/g,'\\;');
   const stamp=(value:string)=>new Date(value).toISOString().replace(/[-:]/g,'').replace(/\.\d{3}/,'');
-  return ['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//Shuyang Home//Activities//ZH','BEGIN:VEVENT','UID:'+esc(event.id)+'@shuyang-home','DTSTAMP:'+stamp(new Date().toISOString()),'DTSTART:'+stamp(event.startsAt),'DTEND:'+stamp(event.endsAt),'SUMMARY:'+esc(event.title),'LOCATION:'+esc(event.location),'DESCRIPTION:以沭阳之家活动页面最新安排为准。','END:VEVENT','END:VCALENDAR',''].join('\r\n');
+  return ['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//Shuyang Home//Activities//ZH','BEGIN:VEVENT','UID:'+esc(event.id)+'@shuyang-home','DTSTAMP:'+stamp(new Date().toISOString()),'DTSTART:'+stamp(event.startsAt),'DTEND:'+stamp(event.endsAt),'SUMMARY:'+esc(event.title),'LOCATION:'+esc(event.location),'DESCRIPTION:以沭阳之家活动页面最新安排为准。','END:VEVENT','END:VCALENDAR',''].map(foldCalendarLine).join('\r\n');
 }

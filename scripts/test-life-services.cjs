@@ -17,5 +17,27 @@ async function main(){let count=0;const scope=vue.effectScope();await scope.run(
  {const result=calendarFile({id:'evt',title:'乡情;活动,聚会\n第二行',location:'苏州',startsAt:'2026-12-01T01:00:00Z',endsAt:'2026-12-01T03:00:00Z'});assert.ok(result.includes('DTSTART:20261201T010000Z'));assert.ok(result.includes('SUMMARY:乡情\\;活动\\,聚会\\n第二行'));assert.ok(result.endsWith('END:VCALENDAR\r\n'));count++;}
  {const user=person(),delayed=later(),life=service(user,async(p,m)=>m==='POST'?delayed.promise:[]);life.selected.value={id:'help'};life.entryAction('close','关闭');life.note.value='已处理完毕';const task=life.confirmAction();user.value=null;delayed.resolve({});await task;assert.equal(life.selected.value,null);assert.equal(life.actionPrompt.value,null);count++;}
  {const user=person(),delayed=later(),life=service(user,async p=>p==='/life/entries/service'?delayed.promise:[]);const task=life.open('service');user.value={...user.value,name:'刷新后的同一会员'};delayed.resolve({id:'service',type:'arrival'});await task;assert.equal(life.selected.value.id,'service');count++;}
+ {
+   const title = '中'.repeat(22) + '🎉' + '文'.repeat(38);
+   const event = { id: 'long', title, location: '淮安', startsAt: '2026-12-01T01:00:00Z', endsAt: '2026-12-01T03:00:00Z' };
+   const ics = calendarFile(event);
+   assert.ok(ics.split('\r\n').every(line => Buffer.byteLength(line, 'utf8') <= 75));
+   assert.ok(Buffer.from(ics).toString('utf8').replace(/\r\n /g, '').includes('SUMMARY:' + title + '\r\n'));
+   count++;
+ }
+ {
+   const event = { id: 'newlines', title: '第一行\r第二行\r\n第三行\n第四行', location: '东门\r集合', startsAt: '2026-12-01T01:00:00Z', endsAt: '2026-12-01T03:00:00Z' };
+   const ics = calendarFile(event).replace(/\r\n /g, '');
+   assert.ok(ics.includes('SUMMARY:第一行\\n第二行\\n第三行\\n第四行\r\n'));
+   assert.ok(ics.includes('LOCATION:东门\\n集合\r\n'));
+   count++;
+ }
+ {
+   const event = { id: 'invalid', title: '活动', location: '沭阳', startsAt: '2026-12-01T01:00:00Z', endsAt: '2026-12-01T03:00:00Z' };
+   for (const status of ['cancelled', 'draft']) assert.throws(() => calendarFile({ ...event, status }), /取消或撤下/);
+   for (const fields of [{ startsAt: '' }, { endsAt: 'invalid' }, { endsAt: event.startsAt }]) assert.throws(() => calendarFile({ ...event, ...fields }), /活动时间无效/);
+   assert.ok(calendarFile({ ...event, status: 'published' }).includes('DTSTART:20261201T010000Z'));
+   count++;
+ }
  });scope.stop();console.log(`PASS: ${count} life-service regression scenarios`);}
 main().catch(error=>{console.error(error);process.exitCode=1;});
