@@ -27,7 +27,8 @@ public class MediaService {
         if(sending&&s(room,"type").equals("direct"))for(Object id:(List<?>)room.get("participants"))if(!id.equals(s(actor,"id"))){Map<String,Object> peer=store.get("user",String.valueOf(id));if(!b(peer,"enabled")||!s(peer,"status").equals("approved")||policy.blocked(s(actor,"id"),String.valueOf(id)))throw new ApiException(403,"对方暂时无法接收附件");}
     }
     public Map<String,Object> upload(MultipartFile file,String scope,String roomId,String originalName,Map<String,Object> actor){
-        auth.member(actor);if(!Arrays.asList("chat","album","product","forum","life","display","broadcast").contains(scope))throw new ApiException(400,"附件用途无效");
+        auth.member(actor);if(!Arrays.asList("chat","album","product","forum","life","display","broadcast","showcase").contains(scope))throw new ApiException(400,"附件用途无效");
+        if(scope.equals("showcase")&&!auth.isAdmin(actor))throw new ApiException(403,"仅管理员可以上传人物与企业展示图片");
         if(scope.equals("broadcast")&&!auth.isAdmin(actor))throw new ApiException(403,"仅管理员可以上传广播语音");
         if(scope.equals("chat"))chatAccess(roomId,actor,true);else if(!Arrays.asList("forum","life").contains(scope)&&(scope.equals("product")?!auth.isAdmin(actor):!auth.isStaff(actor)))throw new ApiException(403,"仅管理人员可以上传展示图片");
         if(file.isEmpty()||file.getSize()>15*1024*1024)throw new ApiException(413,"附件须为1字节至15MB，图片最多8MB");
@@ -113,8 +114,24 @@ public class MediaService {
     }
     public Map<String,Object> bindChat(String attachmentId,String room,String message,Map<String,Object> actor){Map<String,Object> row=store.get("attachment",attachmentId);if(!s(row,"ownerId").equals(s(actor,"id"))||!s(row,"scope").equals("chat")||!s(row,"roomId").equals(room)||(!s(row,"messageId").isEmpty()&&!s(row,"messageId").equals(message)))throw new ApiException(403,"附件不能用于此消息");row.put("messageId",message);store.save("attachment",row);return projection(row);}
     public String bindImage(String attachmentId,String scope,Map<String,Object> actor){Map<String,Object> row=store.get("attachment",attachmentId);if(!s(row,"scope").equals(scope)||!s(row,"type").equals("image")||(!s(row,"ownerId").equals(s(actor,"id"))&&!auth.isAdmin(actor)))throw new ApiException(403,"请选择当前用途的图片");row.put("linked",true);store.save("attachment",row);return attachmentId;}
+    public void bindShowcase(String attachmentId,String showcaseId,Map<String,Object> actor){
+        Map<String,Object> row=store.get("attachment",attachmentId);
+        if(!auth.isAdmin(actor)||!s(row,"ownerId").equals(s(actor,"id"))||!s(row,"scope").equals("showcase")||!s(row,"type").equals("image")||b(row,"linked"))throw new ApiException(403,"请选择本人上传且尚未使用的人物或企业图片");
+        row.putAll(map("linked",true,"showcaseId",showcaseId));store.save("attachment",row);
+    }
+    public void releaseShowcase(String attachmentId,String showcaseId){
+        Map<String,Object> row=store.get("attachment",attachmentId);
+        if(!s(row,"scope").equals("showcase")||!s(row,"showcaseId").equals(showcaseId))return;
+        row.remove("showcaseId");row.put("linked",false);store.save("attachment",row);
+    }
     public Map<String,Object> authorize(String id,Map<String,Object> actor){
         Map<String,Object> row=store.get("attachment",id);String scope=s(row,"scope");
+        if(scope.equals("showcase")){
+            if(!b(row,"linked")){if(!auth.isAdmin(actor))throw new ApiException(404,"展示图片尚未公开");return row;}
+            Map<String,Object> entry=store.get("showcase",s(row,"showcaseId"));
+            if(!s(entry,"coverId").equals(id)||(!auth.isAdmin(actor)&&!s(entry,"status").equals("published")))throw new ApiException(404,"展示图片尚未公开或已下架");
+            return row;
+        }
         if(scope.equals("display")){
             boolean published=store.all("display_slide").stream().anyMatch(r->s(r,"mediaId").equals(id)&&s(r,"status").equals("published"));
             if(!published&&!auth.isStaff(actor))throw new ApiException(404,"大屏素材尚未公开");

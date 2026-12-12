@@ -1,5 +1,11 @@
 # 界面截图
 
+## v2.1.0 沭阳英才与沭商汇
+
+[沭阳英才 H5](release-2.1.0/talent-phone.png) · [沭商汇 H5](release-2.1.0/merchant-phone.png) · [电脑管理端](release-2.1.0/talent-management.png) · [全屏登录页](release-2.1.0/full-screen-homecoming-login.png)。
+
+栏目截图由独立虚构演示环境生成；演示人物和企业不对应真实个体或公司。后台图展示演示管理员填写资料、取得授权后发布的流程，不含真实会员数据。全屏登录页展示沭阳县城、老沭河和沭阳高级中学的本地实景照片；画面上的署名指向原作者与 Wikimedia Commons，并依 CC BY-SA 3.0 提供。[登录照片来源与许可](../登录页风景素材来源.md)。浏览器验收覆盖390px手机排版、320px窄屏、搜索筛选、照片替换撤销与发布。
+
 ## v1.11.1 字体与布局
 
 [电脑论坛](railway-layout-desktop-1111.png) · [手机H5论坛](railway-layout-phone-1111.png) · [深色手机论坛](railway-layout-night-1111.png) · [电脑首页](home-layout-desktop-1111.png)。

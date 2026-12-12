@@ -45,6 +45,9 @@ with zipfile.ZipFile(folder / ('backend/shuyang-home-' + version + '.jar')) as j
             meta = json.loads((folder / client / 'release.json').read_text(encoding='utf-8'))
             assert meta == {'version': version, 'target': target, 'demo': False}, client + ': stale or wrong build'
         assert not (folder / 'web' / 'demo-worker.js').exists(), 'Demo worker in production package'
+    if tuple(map(int, version.split('.'))) >= (2, 1, 0):
+        for required in ['ShowcaseController']:
+            assert 'BOOT-INF/classes/com/example/Kcsj/membership/' + required + '.class' in classes
     for required in ['ChatController', 'WeatherController', 'WeatherService', 'MediaService', 'MediaController', 'GalleryController', 'ShopController', 'CheckinController', 'ForumPolicy', 'ForumModerationController']:
         assert 'BOOT-INF/classes/com/example/Kcsj/membership/' + required + '.class' in classes
     if tuple(map(int, version.split('.'))) >= (1, 4, 0):

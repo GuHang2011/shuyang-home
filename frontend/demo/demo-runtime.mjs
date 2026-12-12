@@ -1,5 +1,6 @@
 // Browser-only sample data. This module is never loaded by the production build.
 import { demoShop, upgradeShopOrders, orderWork, orderWorkActions } from './demo-shop.mjs';
+import { demoShowcases, prepareShowcases, canManageShowcases } from './demo-showcases.mjs';
 import { demoExtensions } from './demo-extensions.mjs';
 import { notifyMember, memberNotices, inboxRequest, workPage, signupDetail } from './demo-work.mjs';
 export const demoSchema = 1;
@@ -28,6 +29,7 @@ function railwayMetadata(body) {
 /** Add this release's samples once without replacing existing records or photos. */
 export function upgradeDemoState(state) {
   upgradeShopOrders(state);
+  prepareShowcases(state);
   if (state.eventSignupVersion !== 1) {
     // Previous releases appended a new row each time a member rejoined an event.
     const latest = new Map();
@@ -209,6 +211,8 @@ export async function demoRequest(state, request) {
     else if (/互助|草稿/.test(question)) content = '互助信息示例：\n标题：【简明说明需求】\n所在区域：【大致区域】\n需要的帮助：【具体需求】\n有效时间：【期限】\n补充说明：【已尝试的办法】\n请勿在公开内容中填写身份证、密码或详细住址。核实后到「老乡互助」自行提交审核。';
     return { content, demo: true, truncated: false };
   }
+  const showcase = demoShowcases(state, { path, method, body, actor, query: url.searchParams });
+  if (showcase !== undefined) return showcase;
   const extra = demoExtensions(state, { path, method, body: read ? { query: url.searchParams } : body, actor, member, admin });
   if (extra !== undefined) return extra;
   if (path === '/demo/reset' && method === 'POST') return { reset: true };
@@ -430,6 +434,7 @@ export async function demoRequest(state, request) {
     member();const form = await request.formData(), file = form.get('file');
     const display = form.get('scope') === 'display';
     if (display) admin();
+    if (form.get('scope') === 'showcase' && (!canManageShowcases(actor) || !['image/jpeg','image/png'].includes(file?.type))) fail('请由管理员上传栏目 JPG 或 PNG 图片');
     const limit = display ? (file?.type === 'video/mp4' ? 15 : 8) : 10;
     if (!(file instanceof Blob) || !file.size || file.size > limit * 1024 * 1024) fail('请选择不超过' + limit + 'MB的演示文件');
     const accepted = display ? ['image/jpeg', 'image/png', 'video/mp4'] : ['image/jpeg', 'image/png', 'audio/mpeg', 'audio/wav', 'audio/mp4', 'audio/x-m4a', 'application/pdf', 'text/plain'];
@@ -439,6 +444,7 @@ export async function demoRequest(state, request) {
   }
   if ((match = path.match(/^\/media\/([^/]+)$/)) && read) {
     const media = state.media[match[1]];
+    if (media?.scope === 'showcase' && !state.showcases?.some(row => row.coverId === media.id && row.status === 'published') && !canManageShowcases(actor)) fail('栏目图片尚未公开');
     if (media?.scope === 'display' && !state.displaySlides.some(s => s.mediaId === media.id && s.status === 'published') && actor?.id !== media.ownerId && actor?.role !== 'superadmin') fail('素材尚未公开展示');
     return media?.blob || fail('本机演示附件不存在');
   }

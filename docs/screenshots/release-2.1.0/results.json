@@ -1,0 +1,15 @@
+{
+  "checks": [
+    "talent directory is reachable from the home page and demo people are clearly labeled",
+    "talent detail displays its source and professional profile",
+    "merchant directory separates the entrepreneur and company fields",
+    "merchant search finds business introductions by their service details",
+    "mobile merchant directory fits a 390px viewport without horizontal overflow",
+    "talent and merchant directories fit a narrow 320px viewport",
+    "login scenes load, switch, pause and preserve the existing login form",
+    "admin drafts and uploads a cover, cancelling a replacement preserves it, then consented publication appears publicly",
+    "showcase and login browser flow has no uncaught errors or host API requests"
+  ],
+  "leaks": [],
+  "errors": []
+}
